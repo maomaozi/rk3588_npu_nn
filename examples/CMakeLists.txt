@@ -1,0 +1,5 @@
+add_executable(mnist_train mnist_train.cpp)
+target_link_libraries(mnist_train PRIVATE nn)
+if(HAVE_ARM_FP16)
+    target_compile_options(mnist_train PRIVATE -march=armv8.2-a+fp16)
+endif()

@@ -1,0 +1,70 @@
+#pragma once
+/**
+ * Op 基类 —— 所有神经网络算子的抽象接口
+ *
+ * 每个算子:
+ *   forward(inputs) → outputs    前向计算
+ *   backward(grad_outputs) → grad_inputs  反向传播
+ *
+ * 算子可持有 params_/grad_params_/state_（可训练参数及优化器状态），
+ *   SGD 优化器通过遍历 Op 的这些 vector 统一更新权重。
+ */
+#include "nn/tensor.hpp"
+
+#include <vector>
+#include <memory>
+#include <string>
+
+namespace nn {
+
+class Op {
+public:
+    std::string name_;
+
+    /// 可训练参数（权重、偏置等）
+    std::vector<Tensor::Ptr> params_;
+
+    /// 参数梯度（与 params_ 一一对应）
+    std::vector<Tensor::Ptr> grad_params_;
+
+    /// 优化器状态（momentum 速度等，与 params_ 一一对应）
+    std::vector<Tensor::Ptr> state_;
+
+    /// 前向保存的张量，供反向使用
+    /// 调用者应在每次 forward 前 clear，backward 后 clear
+    std::vector<Tensor::Ptr> saved_for_backward_;
+
+    virtual ~Op() = default;
+
+    /// 前向计算
+    /// @param inputs 输入张量列表
+    /// @return 输出张量列表
+    virtual std::vector<Tensor::Ptr> forward(
+        const std::vector<Tensor::Ptr>& inputs) = 0;
+
+    /// 反向传播
+    /// @param grad_outputs 上游传来的梯度列表
+    /// @return 输入梯度列表（与 forward inputs 一一对应）
+    virtual std::vector<Tensor::Ptr> backward(
+        const std::vector<Tensor::Ptr>& grad_outputs) = 0;
+
+    /// 清零所有梯度
+    virtual void zero_grad();
+
+    /// SGD 优化器步进：更新权重、重建转置
+    /// 每个 Op 子类实现自己的更新逻辑（GPU sgd_w / sgd_bias / wt_build）
+    virtual void optimizer_step(float lr, float momentum, float weight_decay);
+
+    /// 训练/评估模式
+    bool training_ = true;
+    virtual void train() { training_ = true; }
+    virtual void eval()  { training_ = false; }
+
+protected:
+    /// 便捷方法：添加参数及对应梯度和状态
+    void add_param(Tensor::Ptr param);
+};
+
+using OpPtr = std::shared_ptr<Op>;
+
+} // namespace nn

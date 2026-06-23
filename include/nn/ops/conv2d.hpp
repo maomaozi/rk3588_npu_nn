@@ -1,0 +1,55 @@
+#pragma once
+/**
+ * Conv2D —— 2D 卷积
+ *
+ * 计算分解: im2col + NPU GEMM + scatter
+ * 前向: GPU im2col→native B + NPU GEMM + GPU scatter(融ReLU)
+ * 反向 dW: GPU gather(grad→native A) + im2col_t(native B) + NPU GEMM + dw_pack
+ * 反向 dX: GPU packA(WT) + gatherB(grad→native B) + NPU GEMM + col2im
+ *
+ * 端口自 cnn_train.cpp:392-445
+ */
+#include "nn/op.hpp"
+#include "nn/npu_gemm_zc.hpp"
+
+#include <memory>
+
+namespace nn {
+
+class Conv2D : public Op {
+    int in_channels_, out_channels_;
+    int kh_, kw_, stride_, pad_;
+    int Kdim_;  // = in_channels * kh * kw
+
+    // NPU GEMM 上下文 (hash-based 懒初始化)
+    struct NpuCtx {
+        std::unique_ptr<NpuGemmZc> fwd, dw, dx;
+        uint64_t fwd_key = 0, dw_key = 0, dx_key = 0;
+    };
+    std::unique_ptr<NpuCtx> npu_;
+
+    // 权重转置 WT[Kdim][up(Co,32)] (GPU 常驻 DMA-BUF)
+    Tensor::Ptr WT_;
+
+public:
+    /// @param in_c  输入通道数
+    /// @param out_c 输出通道数
+    /// @param k     卷积核大小 (方形)
+    /// @param s     步长
+    /// @param p     padding
+    Conv2D(int in_c, int out_c, int k, int s = 1, int p = 0);
+
+    int OH(int H) const { return (H + 2 * pad_ - kh_) / stride_ + 1; }
+    int OW(int W) const { return (W + 2 * pad_ - kw_) / stride_ + 1; }
+
+    std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
+    std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;
+    void optimizer_step(float lr, float momentum, float weight_decay) override;
+
+    // 供 SGD 使用的维度信息
+    int in_channels()  const { return in_channels_; }
+    int out_channels() const { return out_channels_; }
+    int Kdim() const { return Kdim_; }
+};
+
+} // namespace nn

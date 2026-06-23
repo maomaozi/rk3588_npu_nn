@@ -1,0 +1,554 @@
+/**
+ * Device 单例实现 —— OpenCL GPU 上下文 + NPU 上下文管理
+ *
+ * 端口自 cnn_train.cpp:106-286
+ * 内嵌全部 GPU 内核源码，运行时编译所有内核。
+ */
+#include "nn/device.hpp"
+#include "nn/dma_buf.hpp"
+#include "nn/tensor.hpp"
+#include "nn/npu_gemm_zc.hpp"
+
+#include <iostream>
+#include <vector>
+#include <cstring>
+
+#ifdef NN_HAVE_CLBLAST
+#include <clblast.h>
+#endif
+
+namespace nn {
+
+// ═══════════════════════════════════════════════════════════════
+// 内嵌 GPU 内核源码
+// 端口自 cnn_train.cpp:140-264，新增 relu_fwd, add, batchnorm, dropout 系列
+// ═══════════════════════════════════════════════════════════════
+
+static constexpr const char* GPU_KERNEL_SRC = R"CLC(
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+// ──── 激活函数 ────
+
+__kernel void relu_fwd(__global const half* in, __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float v = (float)in[i];
+    out[i] = (half)(v < 0.0f ? 0.0f : v);
+}
+
+__kernel void relu_bwd(__global const half* act, __global half* g, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    if (act[i] <= (half)0) g[i] = (half)0;
+}
+
+// ──── 池化 ────
+
+__kernel void pool(__global const half* in, __global half* out,
+                   __global int* am, int C, int H, int W, int OH, int OW) {
+    int ow = get_global_id(0), oh = get_global_id(1), c = get_global_id(2);
+    if (c >= C || oh >= OH || ow >= OW) return;
+    float mx = -1e30f; int mi = 0;
+    for (int r = 0; r < 2; r++)
+        for (int kc = 0; kc < 2; kc++) {
+            float v = (float)in[(c * H + oh * 2 + r) * W + ow * 2 + kc];
+            if (v > mx) { mx = v; mi = r * 2 + kc; }
+        }
+    out[(c * OH + oh) * OW + ow] = (half)mx;
+    am[(c * OH + oh) * OW + ow] = mi;
+}
+
+__kernel void pool_bwd(__global const half* go, __global const int* am,
+                       __global half* gi, int C, int H, int W, int OH, int OW) {
+    int w = get_global_id(0), h = get_global_id(1), c = get_global_id(2);
+    if (c >= C || h >= H || w >= W) return;
+    int oh = h / 2, ow = w / 2, pos = (h % 2) * 2 + (w % 2);
+    half v = 0;
+    if (oh < OH && ow < OW && am[(c * OH + oh) * OW + ow] == pos)
+        v = go[(c * OH + oh) * OW + ow];
+    gi[(c * H + h) * W + w] = v;
+}
+
+// ──── 逐元素运算 ────
+
+__kernel void add_fwd(__global const half* a, __global const half* b,
+                      __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    out[i] = (half)((float)a[i] + (float)b[i]);
+}
+
+__kernel void mul_fwd(__global const half* a, __global const half* b,
+                      __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    out[i] = (half)((float)a[i] * (float)b[i]);
+}
+
+// ──── 通用数据搬运 ────
+
+// 跨步拷贝 + 零填充
+__kernel void pack(__global const half* src, __global half* dst,
+                   int totRows, int ds, int vr, int vc, int ss) {
+    int c = get_global_id(0), r = get_global_id(1);
+    if (r >= totRows || c >= ds) return;
+    dst[r * ds + c] = (r < vr && c < vc) ? src[r * ss + c] : (half)0;
+}
+
+// bias 梯度: db[o] += sum_b go[b * outf + o]
+__kernel void reduce_db(__global const half* go, __global float* db,
+                        int B, int outf) {
+    int o = get_global_id(0);
+    if (o >= outf) return;
+    float s = 0;
+    for (int b = 0; b < B; b++) s += (float)go[b * outf + o];
+    db[o] += s;
+}
+
+// ──── Dropout ────
+// mask: float 值 ∈ [0,1], > scale 则保留，否则置零 (inverted dropout)
+__kernel void dropout_fwd(__global const half* in, __global half* out,
+                          __global const float* mask, int N, float scale) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    out[i] = (half)(mask[i] > scale ? (float)in[i] * (1.0f / (1.0f - scale))
+                                    : 0.0f);
+}
+
+__kernel void dropout_bwd(__global const half* grad_out,
+                          __global half* grad_in,
+                          __global const float* mask, int N, float scale) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    grad_in[i] = (half)(mask[i] > scale
+        ? (float)grad_out[i] * (1.0f / (1.0f - scale))
+        : 0.0f);
+}
+
+// ──── Batch Normalization (通道级) ────
+// 输入布局: [N][C][H][W], 沿 N/H/W 归约
+// Step 1: 每线程计算部分和，写入临时缓冲
+__kernel void bn_reduce_mean(__global const half* in,
+                             __global float* partial_sum,
+                             int C, int NHW, int NHW_per_wi) {
+    int c = get_global_id(0);
+    if (c >= C) return;
+    float sum = 0;
+    int base = c * NHW;
+    for (int j = 0; j < NHW; j++)
+        sum += (float)in[base + j];
+    partial_sum[c] = sum / (float)NHW;
+}
+
+__kernel void bn_reduce_var(__global const half* in,
+                            __global const float* mean,
+                            __global float* partial_var,
+                            int C, int NHW) {
+    int c = get_global_id(0);
+    if (c >= C) return;
+    float m = mean[c], sum_sq = 0;
+    int base = c * NHW;
+    for (int j = 0; j < NHW; j++) {
+        float d = (float)in[base + j] - m;
+        sum_sq += d * d;
+    }
+    partial_var[c] = sum_sq / (float)NHW;
+}
+
+__kernel void bn_fwd(__global const half* in, __global half* out,
+                     __global const float* mean, __global const float* var,
+                     __global const half* gamma, __global const half* beta,
+                     int C, int NHW, float eps) {
+    int i = get_global_id(0);
+    if (i >= C * NHW) return;
+    int c = i / NHW;
+    float x_hat = ((float)in[i] - mean[c]) / sqrt(var[c] + eps);
+    out[i] = (half)(x_hat * (float)gamma[c] + (float)beta[c]);
+}
+
+__kernel void bn_bwd(__global const half* grad_out, __global const half* in,
+                     __global half* grad_in,
+                     __global float* dgamma, __global float* dbeta,
+                     __global const float* mean, __global const float* var,
+                     __global const half* gamma,
+                     int C, int NHW, float eps) {
+    int c = get_global_id(0);
+    if (c >= C) return;
+    float m = mean[c], inv_std = 1.0f / sqrt(var[c] + eps);
+    float g = (float)gamma[c];
+    float sum_dg = 0, sum_dg_xh = 0;
+    int base = c * NHW;
+    for (int j = 0; j < NHW; j++) {
+        float x_hat = ((float)in[base + j] - m) * inv_std;
+        float dout = (float)grad_out[base + j];
+        sum_dg += dout;
+        sum_dg_xh += dout * x_hat;
+        dbeta[c] += dout;
+    }
+    dgamma[c] += sum_dg_xh;
+    float factor = g * inv_std;
+    for (int j = 0; j < NHW; j++) {
+        float x_hat = ((float)in[base + j] - m) * inv_std;
+        float dout = (float)grad_out[base + j];
+        grad_in[base + j] = (half)(factor * (dout - (sum_dg + x_hat * sum_dg_xh) / (float)NHW));
+    }
+}
+
+// ──── SGD / 权重维护 ────
+
+__kernel void sgd_w(__global half* W, __global float* dW, __global float* vW,
+                    int rows, int cols, int Wstride,
+                    float lr, float mom, float wd) {
+    int i = get_global_id(0);
+    if (i >= rows * cols) return;
+    int r = i / cols, c = i % cols, wi = r * Wstride + c;
+    float g = dW[i] + wd * (float)W[wi];
+    float v = mom * vW[i] + g;
+    vW[i] = v;
+    W[wi] = (half)((float)W[wi] - lr * v);
+    dW[i] = 0;
+}
+
+__kernel void sgd_bias(__global half* b, __global float* db,
+                       __global float* vb, int n, float lr, float mom) {
+    int o = get_global_id(0);
+    if (o >= n) return;
+    float v = mom * vb[o] + db[o];
+    vb[o] = v;
+    b[o] = (half)((float)b[o] - lr * v);
+    db[o] = 0;
+}
+
+__kernel void wt_build(__global const half* W, __global half* WT,
+                       int rows, int cols, int Wstride, int WTstride) {
+    int c = get_global_id(0), r = get_global_id(1);
+    if (r >= rows || c >= cols) return;
+    WT[c * WTstride + r] = W[r * Wstride + c];
+}
+
+// ──── NPU Native 布局内核 ────
+// 参考: README_NPU_GPU.md §4.2
+
+// A[M][Kl] -> native A(Kl/8, M, 8)
+__kernel void packA_nat(__global const half* src, __global half* dA,
+                        int M, int Kl, int Kv, int ss) {
+    int k = get_global_id(0), i = get_global_id(1);
+    if (i >= M || k >= Kl) return;
+    half v = (k < Kv) ? src[i * ss + k] : (half)0;
+    int kk = k / 8, k8 = k % 8;
+    dA[(kk * M + i) * 8 + k8] = v;
+}
+
+// im2col 直接产出 native B (Nl/16, Kl/32, 16, 32)
+__kernel void im2col_nat(__global const half* img, __global half* dB,
+    int B, int Ci, int Hi, int Wi, int kh, int kw, int s, int p,
+    int OH, int OW, int Kdim, int Nt, int Kl, int Nl, int K32) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (k >= Kl || n >= Nl) return;
+    half v = 0;
+    if (k < Kdim && n < Nt) {
+        int ow = n % OW, t = n / OW, oh = t % OH, b = t / OH;
+        int c = k / (kh * kw), r = (k / kw) % kh, kc = k % kw;
+        int hi = oh * s - p + r, wi = ow * s - p + kc;
+        if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi)
+            v = img[((b * Ci + c) * Hi + hi) * Wi + wi];
+    }
+    int ni = n / 16, n16 = n % 16, ki = k / 32, k32 = k % 32;
+    dB[((ni * K32 + ki) * 16 + n16) * 32 + k32] = v;
+}
+
+// native C (Nl/4, Co, 4) float -> scatter+relu 到 act[B*Co][OH][OW]
+__kernel void scatter_nat(__global const float* C, __global half* act,
+                          int B, int Co, int OH, int OW) {
+    int sp = get_global_id(0), boc = get_global_id(1);
+    if (boc >= B * Co || sp >= OH * OW) return;
+    int oc = boc % Co, b = boc / Co, oh = sp / OW, ow = sp % OW;
+    int n = (b * OH + oh) * OW + ow;
+    int nj = n / 4, n4 = n % 4;
+    float v = C[(nj * Co + oc) * 4 + n4];
+    act[boc * OH * OW + sp] = (half)(v < 0.0f ? 0.0f : v);
+}
+
+// go[B*Co][OH][OW] -> native A (Kl/8, Co, 8)  [conv dW 用]
+__kernel void gather_nat(__global const half* go, __global half* dA,
+                         int B, int Co, int OH, int OW, int Kl) {
+    int k = get_global_id(0), oc = get_global_id(1);
+    if (oc >= Co || k >= Kl) return;
+    int Nt = B * OH * OW;
+    half v = 0;
+    if (k < Nt) {
+        int ow = k % OW, t = k / OW, oh = t % OH, b = t / OH;
+        v = go[((b * Co + oc) * OH + oh) * OW + ow];
+    }
+    int kk = k / 8, k8 = k % 8;
+    dA[(kk * Co + oc) * 8 + k8] = v;
+}
+
+// im2col 转置直接产出 native B（含 T 段拆分，K>8192）
+__kernel void im2col_t_nat(__global const half* img, __global half* dB,
+    int B, int Ci, int Hi, int Wi, int kh, int kw, int s, int p,
+    int OH, int OW, int Kdim, int Nt, int Kl, int Nl) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (k >= Kl || n >= Nl) return;
+    half v = 0;
+    if (k < Nt && n < Kdim) {
+        int ow = k % OW, t = k / OW, oh = t % OH, b = t / OH;
+        int c = n / (kh * kw), r = (n / kw) % kh, kc = n % kw;
+        int hi = oh * s - p + r, wi = ow * s - p + kc;
+        if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi)
+            v = img[((b * Ci + c) * Hi + hi) * Wi + wi];
+    }
+    int SEG = 8192, seg = k / SEG, kl = k - seg * SEG;
+    int segKlen = min(SEG, Kl - seg * SEG), segKt = segKlen / 32;
+    long segStart = 0;
+    for (int g = 0; g < seg; g++)
+        segStart += (long)Nl * min(SEG, Kl - g * SEG);
+    int ki = kl / 32, k32 = kl % 32, ni = n / 16, n16 = n % 16;
+    dB[segStart + ((long)(ni * segKt + ki) * 16 + n16) * 32 + k32] = v;
+}
+
+// native C (Nl/4, Co, 4) -> dW[Co][Kdim] +=
+__kernel void dw_pack_nat(__global const float* C, __global float* dW,
+                          int Co, int Kdim) {
+    int kk = get_global_id(0), oc = get_global_id(1);
+    if (oc >= Co || kk >= Kdim) return;
+    int nj = kk / 4, n4 = kk % 4;
+    dW[oc * Kdim + kk] += C[(nj * Co + oc) * 4 + n4];
+}
+
+// 通用 NORM[K][ss] -> native B (Nl/16, Kl/32, 16, 32), K<=8192
+__kernel void packB_nat(__global const half* src, __global half* dB,
+                        int K, int N, int Kl, int Nl, int ss) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (k >= Kl || n >= Nl) return;
+    half v = (k < K && n < N) ? src[k * ss + n] : (half)0;
+    int K32 = Kl / 32, ni = n / 16, n16 = n % 16, ki = k / 32, k32 = k % 32;
+    dB[((ni * K32 + ki) * 16 + n16) * 32 + k32] = v;
+}
+
+// go[B*Co][OH][OW] -> native B (Nl/16, Kl/32, 16, 32)  [conv dX 用]
+__kernel void gatherB_nat(__global const half* go, __global half* dB,
+                          int B, int Co, int OH, int OW, int Kl, int Nl) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (k >= Kl || n >= Nl) return;
+    int Nt = B * OH * OW;
+    half v = 0;
+    if (k < Co && n < Nt) {
+        int ow = n % OW, t = n / OW, oh = t % OH, b = t / OH;
+        v = go[((b * Co + k) * OH + oh) * OW + ow];
+    }
+    int K32 = Kl / 32, ni = n / 16, n16 = n % 16, ki = k / 32, k32 = k % 32;
+    dB[((ni * K32 + ki) * 16 + n16) * 32 + k32] = v;
+}
+
+// go[B][outf] -> native A (Kl/8, M=outf, 8) 转置 [FC dW 用]
+__kernel void transposeA_nat(__global const half* go, __global half* dA,
+                             int M, int K, int Kl) {
+    int k = get_global_id(0), m = get_global_id(1);
+    if (m >= M || k >= Kl) return;
+    half v = (k < K) ? go[k * M + m] : (half)0;
+    int kk = k / 8, k8 = k % 8;
+    dA[(kk * M + m) * 8 + k8] = v;
+}
+
+// native C (Nl/4, M=B, 4) -> out[b*outf+o] = f(C+bias)  [FC 前向]
+__kernel void bias_act_nat(__global const float* C, __global const half* bias,
+                           __global half* out, int B, int outf, int act) {
+    int o = get_global_id(0), b = get_global_id(1);
+    if (b >= B || o >= outf) return;
+    int nj = o / 4, n4 = o % 4;
+    float v = C[(nj * B + b) * 4 + n4] + (float)bias[o];
+    out[b * outf + o] = (half)(act && v < 0.0f ? 0.0f : v);
+}
+
+// native C (Nl/4, M=B, 4) -> gi[b*inf+i]  [FC dX 用]
+__kernel void unpack_nat(__global const float* C, __global half* gi,
+                         int B, int inf) {
+    int i = get_global_id(0), b = get_global_id(1);
+    if (b >= B || i >= inf) return;
+    int nj = i / 4, n4 = i % 4;
+    gi[b * inf + i] = (half)C[(nj * B + b) * 4 + n4];
+}
+
+// native C (Nl/4, M=Kdim, 4) -> col2im -> gi[B*Ci][Hi][Wi]  [conv dX 用]
+__kernel void col2im_nat(__global const float* C, __global half* gi,
+                         int B, int Ci, int Hi, int Wi,
+                         int kh, int kw, int s, int p,
+                         int OH, int OW, int Kdim) {
+    int wi = get_global_id(0), hi = get_global_id(1), bc = get_global_id(2);
+    if (bc >= B * Ci || hi >= Hi || wi >= Wi) return;
+    int c = bc % Ci, b = bc / Ci;
+    float acc = 0;
+    for (int r = 0; r < kh; r++) {
+        int on = hi + p - r;
+        if (on % s) continue;
+        int oh = on / s;
+        if (oh < 0 || oh >= OH) continue;
+        for (int kc = 0; kc < kw; kc++) {
+            int om = wi + p - kc;
+            if (om % s) continue;
+            int ow = om / s;
+            if (ow < 0 || ow >= OW) continue;
+            int kk = (c * kh + r) * kw + kc;
+            int n = (b * OH + oh) * OW + ow;
+            int nj = n / 4, n4 = n % 4;
+            acc += C[(nj * Kdim + kk) * 4 + n4];
+        }
+    }
+    gi[((b * Ci + c) * Hi + hi) * Wi + wi] = (half)acc;
+}
+
+)CLC";
+
+// ═══════════════════════════════════════════════════════════════
+// Device 单例
+// ═══════════════════════════════════════════════════════════════
+
+Device& Device::instance() {
+    static Device dev;
+    return dev;
+}
+
+Device::~Device() {
+    // Mali GPU 驱动在 clReleaseContext 时可能崩溃
+    // 跳过显式清理，OS 在进程退出时回收资源
+    // (如需干净退出，可设置环境变量 NN_CLEANUP=1)
+    if (!std::getenv("NN_CLEANUP")) return;
+
+    if (q_) clFinish(q_);
+    for (auto& [name, k] : kernels_) {
+        if (k) clReleaseKernel(k);
+    }
+    kernels_.clear();
+    if (prog_) clReleaseProgram(prog_);
+    if (q_)    clReleaseCommandQueue(q_);
+    if (ctx_)  clReleaseContext(ctx_);
+}
+
+bool Device::init(const char* kernel_source) {
+    if (ok_) return true;
+    if (!init_gpu(kernel_source)) return false;
+#ifdef NN_HAVE_RKNN
+    init_npu();  // NPU 失败不阻止 GPU 使用
+#endif
+    ok_ = true;
+    return true;
+}
+
+bool Device::init_gpu(const char* kernel_source) {
+    cl_int err;
+    cl_uint num_platforms;
+    if (clGetPlatformIDs(1, &plat_, &num_platforms) != CL_SUCCESS || num_platforms == 0)
+        return false;
+
+    // 优先 GPU，回退 CPU
+    err = clGetDeviceIDs(plat_, CL_DEVICE_TYPE_GPU, 1, &dev_, nullptr);
+    if (err != CL_SUCCESS) {
+        err = clGetDeviceIDs(plat_, CL_DEVICE_TYPE_CPU, 1, &dev_, nullptr);
+        if (err != CL_SUCCESS) return false;
+    }
+
+    ctx_ = clCreateContext(nullptr, 1, &dev_, nullptr, nullptr, &err);
+    if (err != CL_SUCCESS) return false;
+
+    q_ = clCreateCommandQueueWithProperties(ctx_, dev_, nullptr, &err);
+    if (err != CL_SUCCESS) return false;
+
+    // 加载 DMA-BUF 导入扩展
+    imp_ = (pfnImport)clGetExtensionFunctionAddressForPlatform(plat_, "clImportMemoryARM");
+    acq_ = (pfnAcqRel)clGetExtensionFunctionAddressForPlatform(plat_, "clEnqueueAcquireExternalMemObjectsKHR");
+    rel_ = (pfnAcqRel)clGetExtensionFunctionAddressForPlatform(plat_, "clEnqueueReleaseExternalMemObjectsKHR");
+
+    if (!imp_ || !acq_ || !rel_) {
+        std::cerr << "[nn::Device] cl_arm_import_memory 扩展不可用（需要 Mali GPU）\n";
+        std::cerr << "[nn::Device] GPU 零拷贝不可用，将使用 CPU fallback\n";
+        // 不设置 gpu_ok_ = true —— 让算子走 CPU fallback
+        return true;  // 不算失败，CPU fallback 仍可用
+    }
+
+    // 编译 GPU 内核
+    const char* src = kernel_source ? kernel_source : GPU_KERNEL_SRC;
+    cl_int build_err;
+    prog_ = clCreateProgramWithSource(ctx_, 1, &src, nullptr, &build_err);
+    if (build_err != CL_SUCCESS) return false;
+
+    build_err = clBuildProgram(prog_, 1, &dev_, "", nullptr, nullptr);
+    if (build_err != CL_SUCCESS) {
+        size_t log_len;
+        clGetProgramBuildInfo(prog_, dev_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_len);
+        std::vector<char> log(log_len + 1);
+        clGetProgramBuildInfo(prog_, dev_, CL_PROGRAM_BUILD_LOG, log_len, log.data(), nullptr);
+        std::cerr << "[nn::Device] GPU 内核编译失败:\n" << log.data() << "\n";
+        return false;
+    }
+
+    gpu_ok_ = true;
+    return true;
+}
+
+bool Device::init_npu() {
+#ifdef NN_HAVE_RKNN
+    // NPU 初始化延迟到首次 create_gemm 调用
+    npu_ok_ = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+cl_kernel Device::get_kernel(const std::string& name) {
+    auto it = kernels_.find(name);
+    if (it != kernels_.end()) return it->second;
+
+    cl_int err;
+    cl_kernel k = clCreateKernel(prog_, name.c_str(), &err);
+    if (err != CL_SUCCESS) return nullptr;
+    kernels_[name] = k;
+    return k;
+}
+
+cl_mem Device::import_dmabuf(int fd, size_t size) {
+    if (!imp_) return nullptr;
+    cl_int err;
+    cl_import_properties_arm props[] = {
+        CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM, 0
+    };
+    cl_mem mem = imp_(ctx_, CL_MEM_READ_WRITE, props, &fd, size, &err);
+    return (err == CL_SUCCESS) ? mem : nullptr;
+}
+
+void Device::acquire(cl_mem mem) {
+    if (acq_ && mem) acq_(q_, 1, &mem, 0, nullptr, nullptr);
+}
+
+void Device::release(cl_mem mem) {
+    if (rel_ && mem) rel_(q_, 1, &mem, 0, nullptr, nullptr);
+}
+
+void Device::acquire(DmaBuf& buf) {
+    acquire(buf.gpu());
+}
+
+void Device::release(DmaBuf& buf) {
+    release(buf.gpu());
+}
+
+void Device::acquire(Tensor& t) {
+    if (t.has_buf()) acquire(t.gpu_buf());
+}
+
+void Device::release(Tensor& t) {
+    if (t.has_buf()) release(t.gpu_buf());
+}
+
+void Device::finish() {
+    if (q_) clFinish(q_);
+}
+
+std::unique_ptr<NpuGemmZc> Device::create_gemm(int M, int K, int N, bool native) {
+    auto gemm = std::make_unique<NpuGemmZc>();
+    if (!gemm->init(M, K, N, native)) return nullptr;
+    return gemm;
+}
+
+} // namespace nn

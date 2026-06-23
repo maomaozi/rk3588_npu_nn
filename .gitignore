@@ -1,0 +1,142 @@
+# =========================
+# Build
+# =========================
+build/
+cmake-build-*/
+out/
+bin/
+lib/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+Makefile
+
+# Ninja
+.ninja_deps
+.ninja_log
+
+# =========================
+# Visual Studio
+# =========================
+.vs/
+*.vcxproj.user
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# =========================
+# VSCode
+# =========================
+.vscode/
+
+# =========================
+# CLion / JetBrains
+# =========================
+.idea/
+
+# =========================
+# Linux
+# =========================
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.d
+*.gcda
+*.gcno
+*.gcov
+
+# =========================
+# Windows
+# =========================
+*.obj
+*.lib
+*.dll
+*.exe
+*.pdb
+
+# =========================
+# macOS
+# =========================
+.DS_Store
+
+# =========================
+# Logs
+# =========================
+*.log
+
+# =========================
+# Temporary
+# =========================
+tmp/
+temp/
+.cache/
+
+# =========================
+# Training Outputs
+# =========================
+checkpoints/
+runs/
+tensorboard/
+results/
+
+# =========================
+# Dataset
+# =========================
+data/
+datasets/
+
+# 如果想保留目录结构
+!data/.gitkeep
+!datasets/.gitkeep
+
+# =========================
+# Model Files
+# =========================
+models/*.bin
+models/*.ckpt
+models/*.weights
+models/*.onnx
+models/*.rknn
+
+# 保留目录
+!models/.gitkeep
+
+# =========================
+# OpenCL Cache
+# =========================
+*.clbin
+*.spv
+*.ptx
+
+# =========================
+# Test Outputs
+# =========================
+coverage/
+*.profraw
+*.profdata
+
+# =========================
+# Python (如果有训练脚本)
+# =========================
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# =========================
+# Archives
+# =========================
+*.zip
+*.tar
+*.tar.gz
+*.7z
+
+mnist_data
