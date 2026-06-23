@@ -7,12 +7,13 @@
  * 然后重建 WT（wt_build 核）
  */
 #include "nn/op.hpp"
+#include "nn/optimizer.hpp"
 
 #include <vector>
 
 namespace nn {
 
-class SGD {
+class SGD : public Optimizer {
     float lr_;
     float momentum_;
     float weight_decay_;
@@ -21,10 +22,10 @@ public:
     SGD(float lr, float momentum = 0.9f, float weight_decay = 1e-4f);
 
     /// 更新所有 Op 的可训练参数
-    void step(const std::vector<OpPtr>& ops);
+    void step(const std::vector<OpPtr>& ops) override;
 
     /// 清零所有梯度
-    void zero_grad(const std::vector<OpPtr>& ops);
+    void zero_grad(const std::vector<OpPtr>& ops) override;
 };
 
 } // namespace nn

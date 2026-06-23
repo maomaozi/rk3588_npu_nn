@@ -9,10 +9,11 @@
  * (若需 logits→softmax 融合，请用 SoftmaxCrossEntropy。)
  */
 #include "nn/op.hpp"
+#include "nn/loss.hpp"
 
 namespace nn {
 
-class CrossEntropy : public Op {
+class CrossEntropy : public Op, public Loss {
     float loss_ = 0.0f;
     float accuracy_ = 0.0f;
     Tensor::Ptr grad_cache_;   // [B, C] 梯度
@@ -23,8 +24,9 @@ class CrossEntropy : public Op {
 public:
     CrossEntropy();
 
-    float loss() const { return loss_; }
+    float loss() const override { return loss_; }
     float accuracy() const { return accuracy_; }
+    std::vector<MetricVal> metrics() const override { return {{"acc", accuracy_}}; }
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;

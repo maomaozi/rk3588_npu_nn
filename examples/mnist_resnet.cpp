@@ -159,8 +159,10 @@ int main(int argc, char** argv) {
     g.train();
     std::cout << g.summary() << "\n";
 
-    auto loss_fn = std::static_pointer_cast<SoftmaxCrossEntropy>(g.ops().back());
     Adam opt(lr, 0.9f, 0.999f, 1e-8f, 0.0f);
+
+    // Trainer 门面：自动识别损失节点，封装 forward/backward/step/zero_grad 与 GPU 同步
+    Trainer trainer(g, opt);
 
     std::vector<int> train_idx(train.n), test_idx(test.n);
     std::iota(train_idx.begin(), train_idx.end(), 0);
@@ -181,15 +183,9 @@ int main(int argc, char** argv) {
             int start = bi * batch;
             train.batch(train_idx, start, batch, img->f16(), labels->i32());
 
-            g.forward();
-            dev.finish();
-            float loss = lt->f32()[0];
-            float acc  = loss_fn->accuracy();
-
-            g.backward();
-            opt.step(g.ops());
-            dev.finish();
-            opt.zero_grad(g.ops());
+            auto r = trainer.train_step();
+            float loss = r.loss;
+            float acc  = r["acc"];
 
             epoch_loss += loss * batch;
             epoch_acc  += acc  * batch;
@@ -200,19 +196,18 @@ int main(int argc, char** argv) {
         epoch_acc  /= num_batches * batch;
 
         // 验证
-        g.eval();
+        trainer.eval();
         float val_loss = 0, val_acc = 0;
         int val_batches = test.n / batch;
         for (int bi = 0; bi < val_batches; bi++) {
             test.batch(test_idx, bi * batch, batch, img->f16(), labels->i32());
-            g.forward();
-            dev.finish();
-            val_loss += loss_fn->loss()     * batch;
-            val_acc  += loss_fn->accuracy() * batch;
+            auto r = trainer.eval_step();
+            val_loss += r.loss   * batch;
+            val_acc  += r["acc"] * batch;
         }
         val_loss /= val_batches * batch;
         val_acc  /= val_batches * batch;
-        g.train();
+        trainer.train();
 
         double elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - total_start).count();

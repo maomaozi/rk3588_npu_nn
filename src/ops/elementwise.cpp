@@ -28,7 +28,7 @@ std::vector<Tensor::Ptr> Add::forward(const std::vector<Tensor::Ptr>& inputs) {
         detail::sArg(k, idx, b->gpu_buf());
         detail::sArg(k, idx, out->gpu_buf());
         detail::sVal(k, idx, N);
-        size_t gs = N;
+        size_t gs = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
         dev.release(*a); dev.release(*b); dev.release(*out);
     } else if (a->dtype() == DType::Float32) {
@@ -75,7 +75,7 @@ std::vector<Tensor::Ptr> Mul::forward(const std::vector<Tensor::Ptr>& inputs) {
         detail::sArg(k, idx, b->gpu_buf());
         detail::sArg(k, idx, out->gpu_buf());
         detail::sVal(k, idx, N);
-        size_t gs = N;
+        size_t gs = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
         dev.release(*a); dev.release(*b); dev.release(*out);
     } else if (a->dtype() == DType::Float32) {
@@ -114,7 +114,7 @@ std::vector<Tensor::Ptr> Mul::backward(const std::vector<Tensor::Ptr>& grad_outp
         detail::sArg(k, idx, b->gpu_buf());
         detail::sArg(k, idx, ga->gpu_buf());
         detail::sVal(k, idx, N);
-        size_t gs = N;
+        size_t gs = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
         dev.release(*go); dev.release(*b); dev.release(*ga);
 

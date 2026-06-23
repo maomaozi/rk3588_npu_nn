@@ -142,10 +142,10 @@ int main(int argc, char** argv) {
     g.train();
     std::cout << g.summary();
 
-    // 获取损失函数引用（用于读取 loss/accuracy）
-    auto loss_fn = std::static_pointer_cast<SoftmaxCrossEntropy>(g.ops().back());
-
     Adam opt(lr, 0.9f, 0.999f, 1e-8f, 0.0f);
+
+    // Trainer 门面：自动识别损失节点，封装 forward/backward/step/zero_grad 与 GPU 同步
+    Trainer trainer(g, opt);
 
     std::cout << "Graph: " << g.ops().size() << " ops\n\n";
 
@@ -175,22 +175,10 @@ int main(int argc, char** argv) {
             int actual_batch = std::min(batch, train.n - start);
             train.batch(train_idx, start, actual_batch, img->f16(), labels->i32());
 
-            // ── 前向 ──
-            g.forward();
-            dev.finish();  // 等 GPU 完成，读 loss
-
-            float loss = lt->f32()[0];
-            float acc  = loss_fn->accuracy();
-
-            // ── 反向 ──
-            g.backward();  // 末尾已含 clFinish，确保梯度就绪
-
-            // ── Adam 更新 ──
-            opt.step(g.ops());
-            dev.finish();
-
-            // ── 清零梯度 ──
-            opt.zero_grad(g.ops());
+            // ── 一步训练（前向+反向+Adam更新+清零梯度，同步细节全封装）──
+            auto r = trainer.train_step();
+            float loss = r.loss;
+            float acc  = r["acc"];
 
             epoch_loss += loss * actual_batch;
             epoch_acc  += acc  * actual_batch;
@@ -206,7 +194,7 @@ int main(int argc, char** argv) {
         epoch_acc  /= train.n;
 
         // ──── 验证 (推理模式) ────
-        g.eval();
+        trainer.eval();
         float val_loss = 0, val_acc = 0;
         int val_batches = (test.n + batch - 1) / batch;
         for (int bi = 0; bi < val_batches; bi++) {
@@ -214,15 +202,13 @@ int main(int argc, char** argv) {
             int actual_batch = std::min(batch, test.n - start);
             test.batch(test_idx, start, actual_batch, img->f16(), labels->i32());
 
-            g.forward();
-            dev.finish();
-
-            val_loss += loss_fn->loss()     * actual_batch;
-            val_acc  += loss_fn->accuracy() * actual_batch;
+            auto r = trainer.eval_step();
+            val_loss += r.loss   * actual_batch;
+            val_acc  += r["acc"] * actual_batch;
         }
         val_loss /= test.n;
         val_acc  /= test.n;
-        g.train();
+        trainer.train();
 
         auto elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - total_start).count();

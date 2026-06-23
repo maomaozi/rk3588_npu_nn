@@ -7,6 +7,7 @@
 GEMM 可选 NPU 或 GPU CLBlast 两种后端，计算图构建时按需选择。
 计算图为 DAG，反向自动微分在分支汇合处正确累加梯度。
 训练为混合精度（fp16 计算 + fp32 主权重），支持权重保存/加载（fp16 或真 fp32）。
+高层 `Trainer` 门面提供类 Keras 的 `train_step()` / `eval_step()`，封装 GPU 同步与样板代码而零运行时开销。
 
 ## 硬件依赖
 
@@ -32,7 +33,7 @@ make -j$(nproc)
 cd build && ctest -j4
 ```
 
-23 个独立单元测试，覆盖所有算子的正确性、优化器、自动微分与权重序列化：
+24 个独立单元测试，覆盖所有算子的正确性、优化器、自动微分、权重序列化与训练驱动：
 
 | 测试 | 覆盖内容 |
 |------|---------|
@@ -59,6 +60,7 @@ cd build && ctest -j4
 | test_adam | adam_w/adam_bias/adam_wt_fuse 三内核 + 多步累积 |
 | test_serialize | 权重保存/加载：fp32 bit 精确往返、fp16 往返、fp32 优于 fp16、BN running 统计、文件输出、错误处理 |
 | test_integration | CNN 端到端前向+反向无崩溃 |
+| test_trainer | Trainer 驱动：train_step 收敛、eval 不更新权重、指标语义、**与手写循环逐位等价**、损失节点自动识别 |
 
 ## 算子清单
 
@@ -82,8 +84,8 @@ cd build && ctest -j4
 | Sigmoid / Tanh | `Sigmoid()` / `Tanh()` | `[…]` → 同形状；反向复用输出 |
 | LeakyReLU | `LeakyReLU(float negative_slope=0.01)` | `[…]` → 同形状 |
 | GELU | `GELU()` | `[…]` → 同形状（tanh 近似） |
-| MaxPool2D | `MaxPool2D(int k=2, int s=2, int p=0)` | `[N,C,H,W]` → `[N,C,OH,OW]`；记录 argmax 供反向散射 |
-| AvgPool2D | `AvgPool2D(int k=2, int s=2, int p=0)` | `[N,C,H,W]` → `[N,C,OH,OW]`；count_include_pad，梯度均匀回灌 |
+| MaxPool2D | `MaxPool2D(int kernel=2, int stride=2, int pad=0)` | `[N,C,H,W]` → `[N,C,OH,OW]`；记录 argmax 供反向散射 |
+| AvgPool2D | `AvgPool2D(int kernel=2, int stride=2, int pad=0)` | `[N,C,H,W]` → `[N,C,OH,OW]`；count_include_pad，梯度均匀回灌 |
 | Flatten | `Flatten(int start_dim=1)` | `[N,C,H,W]` → `[N, C·H·W]`；纯元数据零拷贝视图 |
 | Reshape | `Reshape({dims…})` | `[…]` → 目标形状（允许一个 `-1` 自动推断）；连续时零拷贝 |
 | Concat | `Concat(int axis=1)` | N 个张量沿 `axis` 拼接 → 合并张量；反向按各输入尺寸切分 |
@@ -96,7 +98,7 @@ cd build && ctest -j4
 | 算子 | 构造签名 | 输入 → 输出 |
 |------|---------|------------|
 | Conv2D | `Conv2D(int in_c, int out_c, int k, int s=1, int p=0)` | `[N, in_c, H, W]` → `[N, out_c, OH, OW]`；无 bias；**前向 scatter 阶段恒融合 ReLU** |
-| Linear | `Linear(int inf, int outf, bool bias=true, bool relu=true)` | `[B, inf]` → `[B, outf]`；前接 4D 须先 `Flatten` |
+| Linear | `Linear(int in_features, int out_features, bool bias=true, bool relu=true)` | `[B, in_features]` → `[B, out_features]`；前接 4D 须先 `Flatten` |
 
 NPU 路径使用 native tiled 布局（见下文），GPU 负责 pack/scatter，NPU 仅执行 GEMM。
 
@@ -105,7 +107,7 @@ NPU 路径使用 native tiled 布局（见下文），GPU 负责 pack/scatter，
 | 算子 | 构造签名 | 输入 → 输出 |
 |------|---------|------------|
 | Conv2dGpu | `Conv2dGpu(int in_c, int out_c, int k, int s=1, int p=0)` | 同 `Conv2D`；标准 im2col + CLBlast，**不融合 ReLU** |
-| LinearGpu | `LinearGpu(int inf, int outf, bool bias=true, bool relu=true)` | 同 `Linear`；标准行主序 + CLBlast，`relu=true` 时融合 ReLU |
+| LinearGpu | `LinearGpu(int in_features, int out_features, bool bias=true, bool relu=true)` | 同 `Linear`；标准行主序 + CLBlast，`relu=true` 时融合 ReLU |
 
 构造参数与 NPU 版本一致，可在同一 `Graph` 中混用。
 
@@ -120,15 +122,44 @@ NPU 路径使用 native tiled 布局（见下文），GPU 负责 pack/scatter，
 | SoftmaxCrossEntropy | `SoftmaxCrossEntropy()` | `(logits [B,C] f16, labels [B] i32)` → `loss [1]`；前向一次算 softmax+CE+梯度(写回 logits)+`accuracy()` |
 | CrossEntropy | `CrossEntropy()` | `(probs [B,C] f16, labels [B] i32)` → `loss [1]`；接受**概率**输入的 NLL 交叉熵 |
 | MSELoss | `MSELoss()` | `(pred, target)` 同形状 → `loss [1]`；`loss()` 读标量，反向返回 `2(pred−target)/N` |
-| SGD | `SGD(float lr, float momentum=0.9, float weight_decay=1e-4)` | `step(ops)` / `zero_grad(ops)`；GPU 原地更新 |
-| Adam | `Adam(float lr=1e-3, float b1=0.9, float b2=0.999, float eps=1e-8, float wd=0)` | `step(ops)` / `zero_grad(ops)`；偏置校正按全局步数自动计算，GPU 原地更新 |
+| SGD | `SGD(float lr, float momentum=0.9f, float weight_decay=1e-4f)` | `step(ops)` / `zero_grad(ops)`；GPU 原地更新 |
+| Adam | `Adam(float lr=1e-3f, float beta1=0.9f, float beta2=0.999f, float eps=1e-8f, float weight_decay=0.0f)` | `step(ops)` / `zero_grad(ops)`；偏置校正按全局步数自动计算，GPU 原地更新 |
+| Trainer | `Trainer(Graph&, Optimizer&, OpPtr loss_op=nullptr)` | 高层门面：`train_step()` / `eval_step()` 返回 `{loss, metrics}`，封装同步与样板代码（见下文「高层训练 API」） |
 
-SGD 与 Adam 接口一致可直接替换。两者复用各算子的 `state_`（Adam 额外惰性分配二阶矩 `state2_`），
+`SGD`/`Adam` 均继承 `Optimizer` 抽象基类（`step`/`zero_grad`），接口一致可直接替换；损失算子均实现 `Loss` 接口（`loss()` + `metrics()`）—— 二者共同支撑上层 `Trainer`。
+两者复用各算子的 `state_`（Adam 额外惰性分配二阶矩 `state2_`），
 并通过 `sgd_wt_fuse`/`adam_wt_fuse` 在更新权重的同时重建 NPU 所需的转置权重。
 
 **fp32 主权重（混合精度）**：优化器在 fp32 主副本（`master_`，首次步进时从 fp16 权重惰性建立）上累积更新，
 再 cast 出 fp16 计算权重。这避免了小更新量在 fp16 下的下溢，收敛更稳，并使保存真 fp32 精度成为可能。
 前向/反向计算仍是纯 fp16；开销只落在权重规模的优化器步上，实测可忽略。
+
+### 高层训练 API（Trainer）
+
+`Trainer` 把「已 `build()` 的图 + 优化器 + 损失节点」组合成一行式的逐 step 训练/评估，
+屏蔽用户本不该关心的底层细节：GPU 同步（`dev.finish`）、损失张量裸指针读取、损失算子
+`dynamic_cast`、`opt.step(g.ops())` 耦合，以及 forward/backward/step/zero_grad 的固定顺序。
+
+```cpp
+Adam opt(1e-3f);
+Trainer trainer(g, opt);          // 自动识别图末端的 Loss 节点（也可显式传入 loss_op）
+
+trainer.train();                  // 训练模式（构造时默认）
+auto r = trainer.train_step();    // 前向+反向+更新+清零，一步到位
+use(r.loss, r["acc"]);            // 标量损失 + 附带指标（如 accuracy）
+
+trainer.eval();                   // 推理模式
+auto v = trainer.eval_step();     // 仅前向 + 读指标，不计算/应用梯度
+```
+
+- **零运行时开销**：损失节点的 `dynamic_cast`、损失张量定位均在 `Trainer` **构造期**完成；
+  每步热路径无 downcast / 容器查找 / 额外分配，`dev.finish()` 次数与手写循环 1:1
+  （`test_trainer` 实测两者每步 loss 逐位相同）。
+- **可扩展**：新损失继承 `Loss`、新优化器继承 `Optimizer`，`Trainer` 无需任何改动。
+- **保留灵活性**：`trainer.graph()` / `trainer.optimizer()` 随时取回底层对象做完全手动控制；
+  旧的 `g.forward()` / `opt.step(g.ops())` 手动 API 完全不变。
+- **可选优化**：`train_step(false)` 跳过前向后的同步与指标读取，让前向/反向在 GPU 队列上
+  流水线（适合每 N 步才记录指标的场景）。
 
 ### 权重保存 / 加载
 
@@ -203,19 +234,18 @@ int main() {
     g.train();                 // 训练模式（默认）；推理时 g.eval()
 
     Adam opt(1e-3f);           // 或 SGD sgd(0.01f, 0.9f, 1e-4f);
+    Trainer trainer(g, opt);   // 高层门面：自动识别损失节点
 
     for (int epoch = 0; epoch < 3; epoch++) {
         for (int bi = 0; bi < num_batches; bi++) {
             load_batch(img->f16(), labels->i32());
 
-            g.forward();  dev.finish();
-            float loss_val = lt->f32()[0];
-
-            g.backward();
-            opt.step(g.ops());  dev.finish();
-            opt.zero_grad(g.ops());
+            auto r = trainer.train_step();        // 前向+反向+Adam更新+清零梯度
+            float loss_val = r.loss, acc = r["acc"];
         }
     }
+    // 需要完全手动控制时，底层 API 不变：
+    //   g.forward(); dev.finish(); g.backward(); opt.step(g.ops()); dev.finish(); opt.zero_grad(g.ops());
 }
 ```
 
@@ -242,7 +272,9 @@ NPU 是 GEMM 的性能最优后端；GPU CLBlast 后端（`Conv2dGpu`/`LinearGpu
 > pack/im2col 搬运内核。针对性优化（pack 仅 launch 有效线程、首层 dX 图级死代码消除、
 > `im2col_t_nat` 消除每线程整数除法）将该部分由 ~5.6s 降至 ~3.8s/epoch，端到端较早期提升约 27%。
 > 逐元素/归约内核另做了多尺寸调优（激活、ReLU、Dropout 显式 local size，MSE 归约工作组数按
-> 元素量自适应）。剖析用 `PROF=1 ./build/examples/mnist_train`；微基准见根目录 `bench_*.cpp`。
+> 元素量自适应），并对逐元素内核（ReLU/Sigmoid/Tanh/LeakyReLU/GELU/Add/Mul/Dropout）做 `half8`
+> 向量化：每线程处理 8 元素以填满 Mali-G610 的 128-bit 访存总线（尾部 N%8 标量补齐），
+> 实测带宽受限内核加速 ~1.5–2.8×。剖析用 `PROF=1 ./build/examples/mnist_train`；微基准见根目录 `bench_*.cpp`。
 
 其余优化：pack 权重缓存（仅参数更新后重 pack）、OpenCL event 精准同步、BatchNorm 并行归约、
 权重更新+转置融合内核、GPU SoftmaxCE、张量输出缓存复用、`add_op` 惰性形状推断、
@@ -250,7 +282,7 @@ DAG 反向对线性链保持零拷贝直传。
 
 ## 同步模型
 
-训练循环只需三个显式同步边界：
+训练循环只需三个显式同步边界（用 `Trainer` 时已自动封装，下列为手动 API 的约定）：
 
 ```
 前向完成 → dev.finish()  → 读 loss

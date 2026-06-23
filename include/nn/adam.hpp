@@ -9,12 +9,13 @@
  * 权重衰减以 L2 方式并入梯度 (g = dW + wd·W)，与框架 SGD 行为一致。
  */
 #include "nn/op.hpp"
+#include "nn/optimizer.hpp"
 
 #include <vector>
 
 namespace nn {
 
-class Adam {
+class Adam : public Optimizer {
     float lr_;
     float beta1_;
     float beta2_;
@@ -27,10 +28,10 @@ public:
          float eps = 1e-8f, float weight_decay = 0.0f);
 
     /// 更新所有 Op 的可训练参数（自增步数 t 并计算偏置校正）
-    void step(const std::vector<OpPtr>& ops);
+    void step(const std::vector<OpPtr>& ops) override;
 
     /// 清零所有梯度
-    void zero_grad(const std::vector<OpPtr>& ops);
+    void zero_grad(const std::vector<OpPtr>& ops) override;
 
     /// 当前步数
     int step_count() const { return t_; }

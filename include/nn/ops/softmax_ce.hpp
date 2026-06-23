@@ -9,10 +9,11 @@
  * inputs[1] = labels [B] (int32 DMA-BUF)
  */
 #include "nn/op.hpp"
+#include "nn/loss.hpp"
 
 namespace nn {
 
-class SoftmaxCrossEntropy : public Op {
+class SoftmaxCrossEntropy : public Op, public Loss {
     float loss_ = 0.0f;
     float accuracy_ = 0.0f;
     Tensor::Ptr fwd_cache_;
@@ -22,8 +23,9 @@ class SoftmaxCrossEntropy : public Op {
 public:
     SoftmaxCrossEntropy();
 
-    float loss() const { return loss_; }
+    float loss() const override { return loss_; }
     float accuracy() const { return accuracy_; }
+    std::vector<MetricVal> metrics() const override { return {{"acc", accuracy_}}; }
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;

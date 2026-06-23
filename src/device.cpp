@@ -29,17 +29,37 @@ static constexpr const char* GPU_KERNEL_SRC = R"CLC(
 
 // ──── 激活函数 ────
 
+// half8 向量化: 每线程处理 8 元素 (Mali-G610 128-bit 访存); 尾部 (N%8) 标量补齐。
+// launch 为 ceil(N/8) 线程。
 __kernel void relu_fwd(__global const half* in, __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float v = (float)in[i];
-    out[i] = (half)(v < 0.0f ? 0.0f : v);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        half8 v = vload8(i, in);
+        vstore8(fmax(v, (half8)(0.0h)), i, out);
+    } else {
+        for (int j = base; j < N; j++) {
+            float v = (float)in[j];
+            out[j] = (half)(v < 0.0f ? 0.0f : v);
+        }
+    }
 }
 
 __kernel void relu_bwd(__global const half* act, __global half* g, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    if (act[i] <= (half)0) g[i] = (half)0;
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        half8 a = vload8(i, act);
+        half8 gg = vload8(i, g);
+        // act<=0 处梯度置零 (select: cond?b:a 按元素 MSB)
+        gg = select(gg, (half8)(0.0h), a <= (half8)(0.0h));
+        vstore8(gg, i, g);
+    } else {
+        for (int j = base; j < N; j++)
+            if (act[j] <= (half)0) g[j] = (half)0;
+    }
 }
 
 // ──── 池化 ────
@@ -71,18 +91,35 @@ __kernel void pool_bwd(__global const half* go, __global const int* am,
 
 // ──── 逐元素运算 ────
 
+// half8 向量化 (launch ceil(N/8)); float 中间值匹配标量精度，尾部标量补齐。
 __kernel void add_fwd(__global const half* a, __global const half* b,
                       __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    out[i] = (half)((float)a[i] + (float)b[i]);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 va = convert_float8(vload8(i, a));
+        float8 vb = convert_float8(vload8(i, b));
+        vstore8(convert_half8(va + vb), i, out);
+    } else {
+        for (int j = base; j < N; j++)
+            out[j] = (half)((float)a[j] + (float)b[j]);
+    }
 }
 
 __kernel void mul_fwd(__global const half* a, __global const half* b,
                       __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    out[i] = (half)((float)a[i] * (float)b[i]);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 va = convert_float8(vload8(i, a));
+        float8 vb = convert_float8(vload8(i, b));
+        vstore8(convert_half8(va * vb), i, out);
+    } else {
+        for (int j = base; j < N; j++)
+            out[j] = (half)((float)a[j] * (float)b[j]);
+    }
 }
 
 // ──── 通用数据搬运 ────
@@ -107,22 +144,40 @@ __kernel void reduce_db(__global const half* go, __global float* db,
 
 // ──── Dropout ────
 // mask: float 值 ∈ [0,1], > scale 则保留，否则置零 (inverted dropout)
+// half8 向量化 (launch ceil(N/8)); mask 为 float8。
 __kernel void dropout_fwd(__global const half* in, __global half* out,
                           __global const float* mask, int N, float scale) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    out[i] = (half)(mask[i] > scale ? (float)in[i] * (1.0f / (1.0f - scale))
-                                    : 0.0f);
+    int base = i * 8;
+    if (base >= N) return;
+    float inv = 1.0f / (1.0f - scale);
+    if (base + 8 <= N) {
+        float8 v = convert_float8(vload8(i, in));
+        float8 m = vload8(i, mask);
+        float8 r = select((float8)(0.0f), v * inv, m > (float8)scale);
+        vstore8(convert_half8(r), i, out);
+    } else {
+        for (int j = base; j < N; j++)
+            out[j] = (half)(mask[j] > scale ? (float)in[j] * inv : 0.0f);
+    }
 }
 
 __kernel void dropout_bwd(__global const half* grad_out,
                           __global half* grad_in,
                           __global const float* mask, int N, float scale) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    grad_in[i] = (half)(mask[i] > scale
-        ? (float)grad_out[i] * (1.0f / (1.0f - scale))
-        : 0.0f);
+    int base = i * 8;
+    if (base >= N) return;
+    float inv = 1.0f / (1.0f - scale);
+    if (base + 8 <= N) {
+        float8 v = convert_float8(vload8(i, grad_out));
+        float8 m = vload8(i, mask);
+        float8 r = select((float8)(0.0f), v * inv, m > (float8)scale);
+        vstore8(convert_half8(r), i, grad_in);
+    } else {
+        for (int j = base; j < N; j++)
+            grad_in[j] = (half)(mask[j] > scale ? (float)grad_out[j] * inv : 0.0f);
+    }
 }
 
 // ──── Batch Normalization (通道级) ────
@@ -692,59 +747,130 @@ __kernel void acc_fp16_to_fp32(__global const half* C,   // [N][ldk] FP16
 // fwd: 逐元素; bwd: 原地修改梯度 g。
 // Sigmoid/Tanh 反向用前向输出 y; LeakyReLU/GELU 用前向输入 x。
 
+// half8 向量化 (launch ceil(N/8)); 全程 float8 计算匹配标量精度，尾部标量补齐。
 __kernel void sigmoid_fwd(__global const half* in, __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    out[i] = (half)(1.0f / (1.0f + exp(-(float)in[i])));
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 v = convert_float8(vload8(i, in));
+        vstore8(convert_half8(1.0f / (1.0f + exp(-v))), i, out);
+    } else {
+        for (int j = base; j < N; j++)
+            out[j] = (half)(1.0f / (1.0f + exp(-(float)in[j])));
+    }
 }
 __kernel void sigmoid_bwd(__global const half* y, __global half* g, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float yy = (float)y[i];
-    g[i] = (half)((float)g[i] * yy * (1.0f - yy));
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 yy = convert_float8(vload8(i, y));
+        float8 gg = convert_float8(vload8(i, g));
+        vstore8(convert_half8(gg * yy * (1.0f - yy)), i, g);
+    } else {
+        for (int j = base; j < N; j++) {
+            float yy = (float)y[j];
+            g[j] = (half)((float)g[j] * yy * (1.0f - yy));
+        }
+    }
 }
 
 __kernel void tanh_fwd(__global const half* in, __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    out[i] = (half)tanh((float)in[i]);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        vstore8(convert_half8(tanh(convert_float8(vload8(i, in)))), i, out);
+    } else {
+        for (int j = base; j < N; j++) out[j] = (half)tanh((float)in[j]);
+    }
 }
 __kernel void tanh_bwd(__global const half* y, __global half* g, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float yy = (float)y[i];
-    g[i] = (half)((float)g[i] * (1.0f - yy * yy));
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 yy = convert_float8(vload8(i, y));
+        float8 gg = convert_float8(vload8(i, g));
+        vstore8(convert_half8(gg * (1.0f - yy * yy)), i, g);
+    } else {
+        for (int j = base; j < N; j++) {
+            float yy = (float)y[j];
+            g[j] = (half)((float)g[j] * (1.0f - yy * yy));
+        }
+    }
 }
 
 __kernel void leaky_relu_fwd(__global const half* in, __global half* out, int N, float slope) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float x = (float)in[i];
-    out[i] = (half)(x > 0.0f ? x : slope * x);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 x = convert_float8(vload8(i, in));
+        float8 r = select(slope * x, x, x > (float8)(0.0f));  // x>0?x:slope*x
+        vstore8(convert_half8(r), i, out);
+    } else {
+        for (int j = base; j < N; j++) {
+            float x = (float)in[j];
+            out[j] = (half)(x > 0.0f ? x : slope * x);
+        }
+    }
 }
 __kernel void leaky_relu_bwd(__global const half* x, __global half* g, int N, float slope) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    if ((float)x[i] <= 0.0f) g[i] = (half)((float)g[i] * slope);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 xx = convert_float8(vload8(i, x));
+        float8 gg = convert_float8(vload8(i, g));
+        gg = select(gg * slope, gg, xx > (float8)(0.0f));  // x<=0 处 *slope
+        vstore8(convert_half8(gg), i, g);
+    } else {
+        for (int j = base; j < N; j++)
+            if ((float)x[j] <= 0.0f) g[j] = (half)((float)g[j] * slope);
+    }
 }
 
 // GELU (tanh 近似): 0.5x(1+tanh(√(2/π)(x+0.044715x³)))
 __kernel void gelu_fwd(__global const half* in, __global half* out, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float x = (float)in[i];
-    float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-    out[i] = (half)(0.5f * x * (1.0f + tanh(u)));
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 x = convert_float8(vload8(i, in));
+        float8 u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        vstore8(convert_half8(0.5f * x * (1.0f + tanh(u))), i, out);
+    } else {
+        for (int j = base; j < N; j++) {
+            float x = (float)in[j];
+            float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+            out[j] = (half)(0.5f * x * (1.0f + tanh(u)));
+        }
+    }
 }
 __kernel void gelu_bwd(__global const half* xin, __global half* g, int N) {
     int i = get_global_id(0);
-    if (i >= N) return;
-    float x = (float)xin[i];
-    float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-    float t = tanh(u);
-    float du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
-    float dgelu = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * du;
-    g[i] = (half)((float)g[i] * dgelu);
+    int base = i * 8;
+    if (base >= N) return;
+    if (base + 8 <= N) {
+        float8 x = convert_float8(vload8(i, xin));
+        float8 gg = convert_float8(vload8(i, g));
+        float8 u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        float8 t = tanh(u);
+        float8 du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
+        float8 dgelu = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * du;
+        vstore8(convert_half8(gg * dgelu), i, g);
+    } else {
+        for (int j = base; j < N; j++) {
+            float x = (float)xin[j];
+            float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+            float t = tanh(u);
+            float du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
+            float dgelu = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * du;
+            g[j] = (half)((float)g[j] * dgelu);
+        }
+    }
 }
 
 // ──── 平均池化 (任意 kernel/stride/pad, count_include_pad) ────

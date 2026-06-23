@@ -32,8 +32,10 @@ std::vector<Tensor::Ptr> ReLU::forward(const std::vector<Tensor::Ptr>& inputs) {
         detail::sVal(k, idx, N);
 
         // 显式 local size 256: 实测在 N=2^20 等尺寸下比驱动自选快 ~2.7×，其余尺寸持平
+        // half8 向量化: 每线程 8 元素，launch ceil(N/8)
         size_t local = 256;
-        size_t gs = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;
+        size_t gs = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
 
         dev.release(*in);
@@ -75,8 +77,10 @@ std::vector<Tensor::Ptr> ReLU::backward(const std::vector<Tensor::Ptr>& grad_out
         detail::sVal(k, idx, N);
 
         // 显式 local size 256: 实测在 N=2^20 等尺寸下比驱动自选快 ~2.7×，其余尺寸持平
+        // half8 向量化: 每线程 8 元素，launch ceil(N/8)
         size_t local = 256;
-        size_t gs = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;
+        size_t gs = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
 
         dev.release(*in);

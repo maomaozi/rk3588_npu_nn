@@ -12,10 +12,13 @@
 #include "nn/device.hpp"
 #include "nn/npu_gemm_zc.hpp"
 #include "nn/op.hpp"
+#include "nn/loss.hpp"
 #include "nn/graph.hpp"
+#include "nn/optimizer.hpp"
 #include "nn/sgd.hpp"
 #include "nn/adam.hpp"
 #include "nn/serialize.hpp"
+#include "nn/trainer.hpp"
 
 // 算子
 #include "nn/ops/relu.hpp"

@@ -53,7 +53,8 @@ std::vector<Tensor::Ptr> Dropout::forward(const std::vector<Tensor::Ptr>& inputs
         detail::sVal(k, idx, p_);  // scale = p (mask > p → keep)
         // 显式 local size 256: 避免驱动在某些尺寸自选次优 local size (参见 relu/激活调优)
         size_t local = 256;
-        size_t gs = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
+        size_t gs = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
         dev.release(*in); dev.release(*out); dev.release(*mask_);
     } else {
@@ -91,7 +92,8 @@ std::vector<Tensor::Ptr> Dropout::backward(const std::vector<Tensor::Ptr>& grad_
         detail::sVal(k, idx, p_);
         // 显式 local size 256: 避免驱动在某些尺寸自选次优 local size (参见 relu/激活调优)
         size_t local = 256;
-        size_t gs = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
+        size_t gs = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
         dev.release(*go); dev.release(*mask);
     }

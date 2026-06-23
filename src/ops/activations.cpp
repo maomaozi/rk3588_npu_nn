@@ -29,7 +29,8 @@ Tensor::Ptr act_fwd(const char* kname, const Tensor::Ptr& in, Tensor::Ptr& cache
         if (has_param) detail::sVal(k, idx, param);
         // 显式 local size 256: 实测在 N≈2^18 等尺寸下比驱动自选快 ~3×，其余尺寸持平
         size_t local = 256;
-        size_t global = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
+        size_t global = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &global, &local, 0, nullptr, nullptr);
         dev.release(*in); dev.release(*out);
     } else if (in->dtype() == DType::Float32) {
@@ -56,7 +57,8 @@ Tensor::Ptr act_bwd(const char* kname, const Tensor::Ptr& saved, const Tensor::P
         detail::sVal(k, idx, N);
         if (has_param) detail::sVal(k, idx, param);
         size_t local = 256;
-        size_t global = (((size_t)N + local - 1) / local) * local;
+        size_t nvec = ((size_t)N + 7) / 8;  // half8: 每线程 8 元素
+        size_t global = ((nvec + local - 1) / local) * local;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &global, &local, 0, nullptr, nullptr);
         dev.release(*saved); dev.release(*g);
     } else if (g->dtype() == DType::Float32) {
