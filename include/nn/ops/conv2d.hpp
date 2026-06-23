@@ -36,6 +36,9 @@ class Conv2D : public Op {
     Tensor::Ptr WT_;
     Tensor::Ptr fwd_cache_;
     Tensor::Ptr bwd_cache_;
+    // kernel-index 解码表 [Kdim][3] = {c, r, kc}，供 im2col_t_nat 避免运行时整数除法。
+    // 仅依赖 (Ci,kh,kw)，构造时填一次，GPU 只读。
+    Tensor::Ptr ndec_;
 
 public:
     /// @param in_c  输入通道数

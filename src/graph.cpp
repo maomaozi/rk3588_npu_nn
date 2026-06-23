@@ -50,6 +50,15 @@ std::vector<Tensor::Ptr> Graph::add_op(OpPtr op, const std::vector<Tensor::Ptr>&
 
 void Graph::build() {
     topo_order_ = ops_;
+
+    // 死代码消除：若某节点的所有输入都是外部输入 (无上游 producer)，
+    // 其输入梯度 dX 不会被任何节点消费，反向时可跳过 dX 计算。
+    for (auto& node : nodes_) {
+        bool any_internal = false;
+        for (auto& src : node.input_sources)
+            if (src.first >= 0) { any_internal = true; break; }
+        node.op->needs_input_grad_ = any_internal;
+    }
 }
 
 void Graph::forward() {

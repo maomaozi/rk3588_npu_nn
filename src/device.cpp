@@ -379,25 +379,25 @@ __kernel void gather_nat(__global const half* go, __global half* dA,
 }
 
 // im2col 转置直接产出 native B（含 T 段拆分，K>8192）
+// 优化: 闭式 segStart (消除 per-thread 循环) + kernel-index 解码表 ndec[n]={c,r,kc}
+//       (消除 c/r/kc 运行时整数除法) + SEG/32/16 用 2 的幂移位。
+// 调用方 launch (Nt, Kdim) 仅有效线程；[Nt,Kl)/[Kdim,Nl) 填充区由 NpuGemmZc::init 预置零保持。
 __kernel void im2col_t_nat(__global const half* img, __global half* dB,
-    int B, int Ci, int Hi, int Wi, int kh, int kw, int s, int p,
-    int OH, int OW, int Kdim, int Nt, int Kl, int Nl) {
+    __global const int* ndec,
+    int B, int Ci, int Hi, int Wi, int s, int p,
+    int OH, int OW, int Nt, int Kl, int Nl) {
     int k = get_global_id(0), n = get_global_id(1);
-    if (k >= Kl || n >= Nl) return;
+    if (k >= Nt || n >= Nl) return;
+    int ow = k % OW, t = k / OW, oh = t % OH, b = t / OH;
+    int c = ndec[n * 3], r = ndec[n * 3 + 1], kc = ndec[n * 3 + 2];
+    int hi = oh * s - p + r, wi = ow * s - p + kc;
     half v = 0;
-    if (k < Nt && n < Kdim) {
-        int ow = k % OW, t = k / OW, oh = t % OH, b = t / OH;
-        int c = n / (kh * kw), r = (n / kw) % kh, kc = n % kw;
-        int hi = oh * s - p + r, wi = ow * s - p + kc;
-        if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi)
-            v = img[((b * Ci + c) * Hi + hi) * Wi + wi];
-    }
-    int SEG = 8192, seg = k / SEG, kl = k - seg * SEG;
-    int segKlen = min(SEG, Kl - seg * SEG), segKt = segKlen / 32;
-    long segStart = 0;
-    for (int g = 0; g < seg; g++)
-        segStart += (long)Nl * min(SEG, Kl - g * SEG);
-    int ki = kl / 32, k32 = kl % 32, ni = n / 16, n16 = n % 16;
+    if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi)
+        v = img[((b * Ci + c) * Hi + hi) * Wi + wi];
+    int seg = k >> 13, kl = k & 8191;                  // SEG = 8192 = 2^13
+    int segKt = min(8192, Kl - (seg << 13)) >> 5;      // segKlen / 32
+    long segStart = (long)seg * Nl * 8192;             // 闭式: 完整前序段长度恒为 SEG
+    int ki = kl >> 5, k32 = kl & 31, ni = n >> 4, n16 = n & 15;
     dB[segStart + ((long)(ni * segKt + ki) * 16 + n16) * 32 + k32] = v;
 }
 

@@ -105,6 +105,11 @@ bool NpuGemmZc::init(int M, int K, int N, bool native) {
         return false;
     }
 
+    // 预置零 A/B：native pack 内核仅写有效区（k<Kdim 等），零填充区依赖此处一次性清零保持。
+    // 这样 pack 内核可只启动有效线程，省去 ~72% 的零写访存（详见 conv2d.cpp launch 尺寸）。
+    memset(dA.ptr(), 0, dA.size());
+    memset(dB.ptr(), 0, dB.size());
+
     memA_ = rknn_create_mem_from_fd(ctx_, dA.fd(), dA.ptr(), attr_.A.size, 0);
     memB_ = rknn_create_mem_from_fd(ctx_, dB.fd(), dB.ptr(), attr_.B.size, 0);
     memC_ = rknn_create_mem_from_fd(ctx_, dC.fd(), dC.ptr(), attr_.C.size, 0);

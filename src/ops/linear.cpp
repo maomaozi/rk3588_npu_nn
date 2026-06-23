@@ -200,8 +200,8 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
             clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
             dev.release(*go); dev.release(*grad_params_[1]);
         }
-        // ─── dX direct ───
-        {
+        // ─── dX direct ─── (首层无需输入梯度则跳过)
+        if (needs_input_grad_) {
             cl_kernel k = dev.get_kernel("linear_bwd_dx_direct");
             dev.acquire(*go); dev.acquire(*W); dev.acquire(*gi);
             int idx = 0;
@@ -282,9 +282,9 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
             dev.release(*go); dev.release(*grad_params_[1]);
         }
 
-        // ─── dX = go · W (NPU) ───
+        // ─── dX = go · W (NPU) ─── (首层无需输入梯度则跳过)
         uint64_t dx_key = NpuGemmZc::make_key(B, out_features_, in_features_);
-        if (dx_key != npu_->dx_key || !npu_->dx || !npu_->dx->ok) {
+        if (needs_input_grad_ && (dx_key != npu_->dx_key || !npu_->dx || !npu_->dx->ok)) {
             npu_->dx = dev.create_gemm(B, out_features_, in_features_, true);
             npu_->dx_key = dx_key;
             dx_pack_valid_ = false;
@@ -292,7 +292,7 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
 
         cl_event dx_evt_a = nullptr, dx_evt_b = nullptr;
 
-        if (npu_->dx && npu_->dx->ok) {
+        if (needs_input_grad_ && npu_->dx && npu_->dx->ok) {
             {
                 cl_kernel k = dev.get_kernel("packA_nat");
                 dev.acquire(*go); dev.acquire(npu_->dx->dA);

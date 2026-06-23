@@ -39,7 +39,11 @@ std::vector<Tensor::Ptr> MaxPool2D::forward(const std::vector<Tensor::Ptr>& inpu
         fwd_cache_ = Tensor::create(out_shape, in->dtype());
     }
     auto out = fwd_cache_;
-    auto am  = Tensor::create({total_C, OH_, OW_}, DType::Int32);  // argmax
+    std::vector<int> am_shape = {total_C, OH_, OW_};
+    if (!am_cache_ || am_cache_->shape() != am_shape) {
+        am_cache_ = Tensor::create(am_shape, DType::Int32);  // argmax (缓存复用)
+    }
+    auto am = am_cache_;
 
     auto& dev = Device::instance();
     if (dev.gpu_ok() && in->dtype() == DType::Float16) {

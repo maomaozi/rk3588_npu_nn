@@ -159,16 +159,21 @@ auto fc2 = g.add_op(std::make_shared<LinearGpu>(128, 10, true, false), {fc1})[0]
 
 ## 性能
 
-MNIST CNN 训练（B=128, RK3588），1 epoch：
+MNIST CNN 训练（B=128, RK3588），每 epoch（含验证）墙钟：
 
 | 后端配置 | 耗时 | 吞吐量 |
 |---------|------|--------|
-| NPU (Conv2D + Linear) | 9.6s | ~6,200 samples/s |
-| Mixed (NPU Conv + GPU FC) | 11.1s | ~5,400 samples/s |
-| GPU (Conv2dGpu + LinearGpu) | 43.4s | ~1,400 samples/s |
+| NPU (Conv2D + Linear) | ~7.2s | ~8,300 samples/s |
+| Mixed (NPU Conv + GPU FC) | ~7.7s | ~7,800 samples/s |
+| GPU (Conv2dGpu + LinearGpu) | ~44s | ~1,400 samples/s |
 
 NPU 仍然是性能最优选择。GPU CLBlast 后端适合作为 NPU 不可用时的备选方案，
 或在 NPU 被其他任务占用时分担小矩阵 GEMM。
+
+> NPU 路径经下方"瓶颈定位与优化"一轮迭代后，相比早期版本（~9.6s/epoch）提升约 27%。
+> 剖析发现瓶颈不在 NPU 计算（~2.1s/epoch），而在 GPU 端把数据打包成 NPU native 布局的
+> pack/im2col 搬运内核（`PROF=1 ./build/examples/mnist_train` 可看 NPU GEMM 内部分解：
+> `gpu_sync` 即等待这些 GPU 内核的时间，曾达 ~5.6s/epoch）。
 
 ### 已实施的优化
 
@@ -177,8 +182,27 @@ NPU 仍然是性能最优选择。GPU CLBlast 后端适合作为 NPU 不可用�
 - **BatchNorm2D 并行归约**：C 个工作组树形归约，替代单线程串行
 - **SGD + 转置融合**：`sgd_wt_fuse` 内核一次完成权重更新和转置
 - **GPU SoftmaxCE**：workgroup-per-row 并行计算 softmax + CE + 梯度
-- **张量输出缓存**：首次分配后复用，每 epoch DMA-BUF 分配从 ~10,000 次降至 ~22 次
+- **张量输出缓存**：首次分配后复用（含 Conv 输出与 MaxPool 的 argmax），每 epoch DMA-BUF 分配降至 ~20 次量级
 - **惰性形状推断**：`add_op` 阶段仅 CPU 推断形状，不启动 GPU 内核
+
+### 瓶颈定位与优化（GPU pack/im2col 搬运内核）
+
+native 布局 pack 内核（`im2col_nat` / `im2col_t_nat` / `gatherB_nat` 等）是 GPU 端主要开销。
+针对性优化（`gpu_sync` 5.6s → 3.8s/epoch，−32%）：
+
+- **仅启动有效线程**：native pack 把 K 维补齐到 32 的倍数（如 conv1 `Kdim=9→32`，72% 线程在写零）。
+  零填充区改由 `NpuGemmZc::init` 一次性预置零保持，pack 内核只 launch 有效线程
+  （`gs` 维度 `Kp→Kdim`、`OCp→Co` 等）。conv1 `im2col_nat` 提速 **9.3×**。
+- **图级死代码消除**：首层（输入全为外部）的输入梯度 dX 不被任何节点消费 →
+  `Op::needs_input_grad_` 由 `Graph::build` 自动置位，`Conv2D`/`Linear` 反向跳过整段 dX
+  （省一次 NPU 往返 + pack + col2im）。
+- **`im2col_t_nat` 内核重写**（通用，适配任意 Ci/kernel/stride/pad）：
+  闭式 `segStart = seg·Nl·SEG`（消除 per-thread 循环）+ kernel-index 解码表
+  `ndec[n]={c,r,kc}`（`Conv2D` 构造时填一次，消除每线程 `c/r/kc` 运行时整数除法，
+  Mali 无硬件整数除法）+ `SEG/32/16` 改用 2 的幂移位。多尺寸实测 1.1–3×。
+
+> 微基准 `bench_kernels.cpp` / `bench_compare.cpp` / `bench_im2colt.cpp`（profiling 队列，
+> 逐内核多尺寸计时 + 正确性校验）位于仓库根目录，可独立编译复跑。
 
 ## 同步模型
 

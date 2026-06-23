@@ -38,6 +38,16 @@ Conv2D::Conv2D(int in_c, int out_c, int k, int s, int p)
         }
 
     add_param(W);  // params_[0] = W
+
+    // kernel-index 解码表: n∈[0,Kdim) → (c, r, kc)，im2col_t_nat 用以免去运行时除法
+    ndec_ = Tensor::create({Kdim_, 3}, DType::Int32);
+    int* nd = ndec_->i32();
+    for (int n = 0; n < Kdim_; n++) {
+        nd[n * 3]     = n / (kh_ * kw_);
+        nd[n * 3 + 1] = (n / kw_) % kh_;
+        nd[n * 3 + 2] = n % kw_;
+    }
+
     npu_ = std::make_unique<NpuCtx>();
 }
 
@@ -94,7 +104,8 @@ std::vector<Tensor::Ptr> Conv2D::forward(const std::vector<Tensor::Ptr>& inputs)
             detail::sArg(k, idx, npu_->fwd->dB.gpu());
             int ar[] = {B, Ci, H_, W_, kh_, kw_, stride_, pad_, OH_, OW_, Kdim_, Nt, Kp, Np, Kp / 32};
             detail::sInt(k, idx, ar, 15);
-            size_t gs[2] = {(size_t)Kp, (size_t)Np};
+            // 仅启动有效 K 线程 (k<Kdim)：[Kdim,Kp) 零填充区由 NpuGemmZc::init 预置零保持
+            size_t gs[2] = {(size_t)Kdim_, (size_t)Np};
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &evt_b);
             dev.release(*in); dev.release(npu_->fwd->dB);
         }
@@ -167,15 +178,17 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
         // GPU: im2col_t_nat(in) → dWg.dB  (输入 → native B, 含 T 段拆分)
         {
             cl_kernel k = dev.get_kernel("im2col_t_nat");
-            dev.acquire(*in); dev.acquire(npu_->dw->dB);
+            dev.acquire(*in); dev.acquire(npu_->dw->dB); dev.acquire(*ndec_);
             int idx = 0;
             detail::sArg(k, idx, in->gpu_buf());
             detail::sArg(k, idx, npu_->dw->dB.gpu());
-            int ar[] = {B, Ci, H_, W_, kh_, kw_, stride_, pad_, OH_, OW_, Kdim_, Nt, NtA, Klw};
-            detail::sInt(k, idx, ar, 14);
-            size_t gs[2] = {(size_t)NtA, (size_t)Klw};
+            detail::sArg(k, idx, ndec_->gpu_buf());
+            int ar[] = {B, Ci, H_, W_, stride_, pad_, OH_, OW_, Nt, NtA, Klw};
+            detail::sInt(k, idx, ar, 11);
+            // 仅启动有效线程 (k<Nt, n<Kdim)：填充区由预置零保持
+            size_t gs[2] = {(size_t)Nt, (size_t)Kdim_};
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dw_evt_b);
-            dev.release(*in); dev.release(npu_->dw->dB);
+            dev.release(*in); dev.release(npu_->dw->dB); dev.release(*ndec_);
         }
 
         // NPU GEMM (使用 event 精确同步)
@@ -195,6 +208,12 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
             dev.release(npu_->dw->dC); dev.release(*grad_params_[0]);
         }
+    }
+
+    // 首层无需输入梯度：dX 不会被消费，跳过整段 (省 gatherB + NPU dx + col2im + 一次同步)
+    if (!needs_input_grad_) {
+        saved_for_backward_.clear();
+        return {};
     }
 
     // ─── dX = WT[Kdim×Co] · goP[Co×Nt] → col2im ───
@@ -238,7 +257,8 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             detail::sArg(k, idx, npu_->dx->dB.gpu());
             int ar[] = {B, out_channels_, OH_, OW_, OCp, Np};
             detail::sInt(k, idx, ar, 6);
-            size_t gs[2] = {(size_t)OCp, (size_t)Np};
+            // 仅启动有效 K 线程 (k<Co)：[Co,OCp) 零填充区由预置零保持
+            size_t gs[2] = {(size_t)out_channels_, (size_t)Np};
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dx_evt_b);
             dev.release(*go); dev.release(npu_->dx->dB);
         }

@@ -63,6 +63,11 @@ public:
     /// 每个 Op 子类实现自己的更新逻辑（GPU sgd_w / sgd_bias / wt_build）
     virtual void optimizer_step(float lr, float momentum, float weight_decay);
 
+    /// 是否需要计算输入梯度 (dX)。
+    /// Graph::build 对"所有输入均为外部"的节点 (如首层) 置 false，
+    /// 这些节点的 dX 不会被任何上游消费，跳过可省去一次 NPU 往返 + pack/col2im。
+    bool needs_input_grad_ = true;
+
     /// 训练/评估模式
     bool training_ = true;
     virtual void train() { training_ = true; }

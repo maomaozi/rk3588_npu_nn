@@ -13,6 +13,7 @@ class MaxPool2D : public Op {
     int stride_ = 2, pad_ = 0;
     Tensor::Ptr fwd_cache_;
     Tensor::Ptr bwd_cache_;
+    Tensor::Ptr am_cache_;   // argmax 索引缓存，避免每次 forward 重新分配 DMA-BUF
 
 public:
     MaxPool2D(int kernel = 2, int stride = 2, int pad = 0);
