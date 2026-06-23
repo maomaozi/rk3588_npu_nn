@@ -2,7 +2,7 @@
  * Graph 实现 —— 计算图拓扑排序与前向/反向执行
  *
  * 设计要点:
- * - add_op 执行一次前向以获取输出形状（数据值在 forward() 中被覆写）
+ * - add_op 仅推断输出形状（纯 CPU），数据值在 forward() 中被覆写
  * - 记录 input_sources 建立节点间数据流关系，修复多输入节点连接
  * - forward 根据 input_sources 重建输入，执行后原地覆写输出张量
  * - backward 末尾强制 clFinish，确保 GPU 梯度写完后再 SGD
@@ -12,8 +12,27 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <sstream>
+#include <iomanip>
+#include <typeinfo>
+#include <cxxabi.h>
+#include <cstdlib>
 
 namespace nn {
+
+namespace {
+// 去除 typeid 名字修饰，summary() 用于显示算子类型（冷路径）。
+std::string demangle(const char* mangled) {
+    int status = 0;
+    char* d = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+    std::string out = (status == 0 && d) ? d : mangled;
+    std::free(d);
+    // 去掉 nn:: 前缀，简洁显示
+    auto pos = out.rfind("::");
+    if (pos != std::string::npos) out = out.substr(pos + 2);
+    return out;
+}
+} // namespace
 
 std::vector<Tensor::Ptr> Graph::add_op(OpPtr op, const std::vector<Tensor::Ptr>& inputs) {
     Node node;
@@ -50,6 +69,27 @@ std::vector<Tensor::Ptr> Graph::add_op(OpPtr op, const std::vector<Tensor::Ptr>&
 
 void Graph::build() {
     topo_order_ = ops_;
+
+    // 构图合法性校验：尽早在 build 阶段报错，而非 forward 中段错误。
+    for (size_t i = 0; i < nodes_.size(); i++) {
+        auto& node = nodes_[i];
+        for (size_t j = 0; j < node.orig_inputs.size(); j++) {
+            auto& inp = node.orig_inputs[j];
+            // 外部输入必须是已分配缓冲的真实张量（捕获空指针/未初始化占位符）。
+            if (node.input_sources[j].first < 0 && (!inp || !inp->has_buf())) {
+                std::ostringstream oss;
+                oss << "Graph::build: node #" << i << " 的第 " << j
+                    << " 个输入既非任何上游算子的输出，也不是有效的外部张量"
+                    << "（空指针或未分配缓冲）——可能是构图时传错了张量。";
+                throw std::runtime_error(oss.str());
+            }
+        }
+        if (node.outputs.empty()) {
+            std::ostringstream oss;
+            oss << "Graph::build: node #" << i << " 未产生任何输出张量。";
+            throw std::runtime_error(oss.str());
+        }
+    }
 
     // 死代码消除：若某节点的所有输入都是外部输入 (无上游 producer)，
     // 其输入梯度 dX 不会被任何节点消费，反向时可跳过 dX 计算。
@@ -111,11 +151,47 @@ void Graph::backward() {
     Device::instance().finish();
 }
 
+void Graph::train() {
+    for (auto& op : ops_) op->train();
+}
+
+void Graph::eval() {
+    for (auto& op : ops_) op->eval();
+}
+
 Tensor::Ptr Graph::output() const {
     if (nodes_.empty()) return nullptr;
     auto& outputs = nodes_.back().outputs;
     if (outputs.empty()) return nullptr;
     return outputs[0];
+}
+
+std::string Graph::summary() const {
+    std::ostringstream oss;
+    oss << "Graph: " << nodes_.size() << " ops\n";
+    oss << "  idx  layer              inputs        output shape\n";
+    oss << "  ---  -----------------  ------------  ------------\n";
+    for (size_t i = 0; i < nodes_.size(); i++) {
+        auto& node = nodes_[i];
+        std::string ty = demangle(typeid(*node.op).name());
+        // 输入来源描述
+        std::ostringstream src;
+        for (size_t j = 0; j < node.input_sources.size(); j++) {
+            if (j) src << ",";
+            int sn = node.input_sources[j].first;
+            if (sn < 0) src << "ext";
+            else        src << "#" << sn;
+        }
+        oss << "  " << std::setw(3) << i << "  ";
+        oss.width(0);
+        oss << ty;
+        for (size_t p = ty.size(); p < 17; p++) oss << ' ';
+        std::string s = src.str();
+        oss << "  " << s;
+        for (size_t p = s.size(); p < 12; p++) oss << ' ';
+        oss << "  " << (node.outputs.empty() ? "-" : node.outputs[0]->shape_str()) << "\n";
+    }
+    return oss.str();
 }
 
 void Graph::reset() {

@@ -239,6 +239,82 @@ static void t_shared_external_input() {
     CHECK_CLOSE(o2[0], 1.0f, 1e-4f); CHECK_CLOSE(o2[1], 0.0f, 1e-4f);
 }
 
+// ──── 新 API: chain() 链式构图 ────────────────────────────
+
+static void t_chain_api() {
+    // 验证: g.chain(in).then<>()... 与逐个 add_op 行为一致
+    Device::instance().init();
+    auto in = Tensor::create({8}, DType::Float32);
+    for (int i=0;i<8;i++) in->f32()[i] = (float)(i - 4);
+
+    Graph g;
+    auto out = g.chain(in)
+                 .then<ReLU>()
+                 .then<ReLU>()
+                 .then<ReLU>()
+                 .out();
+    g.build();
+    CHECK(g.ops().size() == 3);
+    g.forward();
+    Device::instance().finish();
+
+    auto* o = out->f32();
+    CHECK_CLOSE(o[0], 0.0f, 1e-4f);  // -4
+    CHECK_CLOSE(o[4], 0.0f, 1e-4f);  // 0
+    CHECK_CLOSE(o[5], 1.0f, 1e-4f);  // 1
+    CHECK_CLOSE(o[7], 3.0f, 1e-4f);  // 3
+    // out() 与 g.output() 应指向同一张量
+    CHECK(out == g.output());
+}
+
+// ──── 新 API: add() 变参（单输出 + 多输入），省去 {} 和 [0] ──
+
+static void t_add_variadic() {
+    Device::instance().init();
+    int B=3, C=4;
+    auto logits = Tensor::create({B, C}, DType::Float16);
+    auto labels = Tensor::create({B}, DType::Int32);
+    for (int b=0;b<B;b++) {
+        labels->i32()[b] = b % C;
+        for (int c=0;c<C;c++)
+            logits->f16()[b*C+c] = (float16)(c == labels->i32()[b] ? 5.0f : 0.1f);
+    }
+
+    Graph g;
+    auto relu_out = g.add(std::make_shared<ReLU>(), logits);                       // 单输入
+    auto loss_t   = g.add(std::make_shared<SoftmaxCrossEntropy>(), relu_out, labels); // 双输入
+    g.build(); g.forward();
+    Device::instance().finish();
+
+    float loss = loss_t->f32()[0];
+    CHECK(loss < 0.5f);
+    CHECK(!std::isnan(loss));
+}
+
+// ──── 新 API: train()/eval() 全图模式传播 ─────────────────
+
+static void t_train_eval_mode() {
+    Device::instance().init();
+    auto in = Tensor::create({16}, DType::Float32);
+    for (int i=0;i<16;i++) in->f32()[i] = (float)(i + 1);
+
+    Graph g;
+    auto d = g.add(std::make_shared<Dropout>(0.5f), in);
+    g.add(std::make_shared<ReLU>(), d);
+    g.build();
+
+    // eval(): 所有算子 training_ 应为 false
+    g.eval();
+    for (auto& op : g.ops()) CHECK(op->training_ == false);
+    // 推理模式下 Dropout 直通，前向不应崩溃
+    g.forward();
+    Device::instance().finish();
+
+    // train(): 所有算子 training_ 应为 true
+    g.train();
+    for (auto& op : g.ops()) CHECK(op->training_ == true);
+}
+
 int main() {
     std::cout << "=== test_graph ===\n";
     RUN_TEST(t_build,                    "build_simple_chain");
@@ -250,6 +326,9 @@ int main() {
     RUN_TEST(t_chain_dataflow_integrity, "chain_dataflow_integrity");
     RUN_TEST(t_backward_gradient_flow,   "backward_gradient_flow");
     RUN_TEST(t_shared_external_input,    "shared_external_input");
+    RUN_TEST(t_chain_api,                "chain_api");
+    RUN_TEST(t_add_variadic,             "add_variadic");
+    RUN_TEST(t_train_eval_mode,          "train_eval_mode");
     std::cout << "\nResults: " << _tests_passed << " passed, "
               << _tests_failed << " failed, " << _tests_skipped << " skipped\n";
     return _tests_failed > 0 ? 1 : 0;

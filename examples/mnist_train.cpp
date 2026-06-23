@@ -123,18 +123,23 @@ int main(int argc, char** argv) {
     auto labels = Tensor::create({batch}, DType::Int32);
 
     Graph g;
-    auto c1   = g.add_op(std::make_shared<Conv2D>(1, 8, 3, 1, 1), {img})[0];
-    auto r1   = g.add_op(std::make_shared<ReLU>(), {c1})[0];
-    auto p1   = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {r1})[0];
-    auto c2   = g.add_op(std::make_shared<Conv2D>(8, 16, 3, 1, 1), {p1})[0];
-    auto r2   = g.add_op(std::make_shared<ReLU>(), {c2})[0];
-    auto p2   = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {r2})[0];
-    auto f    = g.add_op(std::make_shared<Flatten>(), {p2})[0];
-    auto fc1o = g.add_op(std::make_shared<Linear>(16 * 7 * 7, 128, true, true), {f})[0];
-    auto r3   = g.add_op(std::make_shared<ReLU>(), {fc1o})[0];
-    auto fc2o = g.add_op(std::make_shared<Linear>(128, 10, true, false), {r3})[0];
-    auto lt   = g.add_op(std::make_shared<SoftmaxCrossEntropy>(), {fc2o, labels})[0];
+    // 链式构图 (chain API): 线性主干一条链拼到 logits，损失层多输入用 add()。
+    auto logits = g.chain(img)
+                    .then<Conv2D>(1, 8, 3, 1, 1)
+                    .then<ReLU>()
+                    .then<MaxPool2D>(2, 2, 0)
+                    .then<Conv2D>(8, 16, 3, 1, 1)
+                    .then<ReLU>()
+                    .then<MaxPool2D>(2, 2, 0)
+                    .then<Flatten>()
+                    .then<Linear>(16 * 7 * 7, 128, true, true)
+                    .then<ReLU>()
+                    .then<Linear>(128, 10, true, false)
+                    .out();
+    auto lt = g.add(std::make_shared<SoftmaxCrossEntropy>(), logits, labels);
     g.build();
+    g.train();
+    std::cout << g.summary();
 
     // 获取损失函数引用（用于读取 loss/accuracy）
     auto loss_fn = std::static_pointer_cast<SoftmaxCrossEntropy>(g.ops().back());
@@ -199,7 +204,8 @@ int main(int argc, char** argv) {
         epoch_loss /= train.n;
         epoch_acc  /= train.n;
 
-        // ──── 验证 ────
+        // ──── 验证 (推理模式) ────
+        g.eval();
         float val_loss = 0, val_acc = 0;
         int val_batches = (test.n + batch - 1) / batch;
         for (int bi = 0; bi < val_batches; bi++) {
@@ -215,6 +221,7 @@ int main(int argc, char** argv) {
         }
         val_loss /= test.n;
         val_acc  /= test.n;
+        g.train();
 
         auto elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - total_start).count();

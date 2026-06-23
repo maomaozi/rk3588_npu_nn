@@ -91,6 +91,25 @@ GPU 路径使用标准行主序布局，无需 native tiled packing/unpacking，
 | SoftmaxCrossEntropy | GPU workgroup-per-row softmax + CE + 梯度原地写回 |
 | SGD | GPU 原地更新权重（sgd_w / sgd_wt_fuse / sgd_bias） |
 
+## 构图 API
+
+`Graph` 提供三种可混用的构图风格，全部构建于同一套 `add_op` 底座，零运行时开销：
+
+| 风格 | 适用 | 写法 |
+|------|------|------|
+| **链式** `chain().then<>()` | 线性主干（最简洁） | `g.chain(x).then<Conv2D>(1,8,3,1,1).then<ReLU>().out()` |
+| **单调用** `add(op, in...)` | 分支 / 多输入 | `g.add(std::make_shared<SoftmaxCrossEntropy>(), logits, labels)` |
+| **底层** `add_op(op, {in...})` | 多输出算子 | `g.add_op(op, {a, b})` 返回全部输出 |
+
+`then<OpT>(args...)` 把构造参数原样转发给算子构造函数，输入自动取链上当前张量；
+`add(op, in...)` 省去 `add_op` 的 `{}` 与 `[0]`，返回首个输出张量。
+
+构图辅助：
+
+- `g.train()` / `g.eval()` —— 一次切换全图 Dropout/BatchNorm 等的训练/推理模式（推理图必备）。
+- `g.summary()` —— 打印各层类型、输入来源、输出形状，便于核对构图（纯 CPU）。
+- `g.build()` —— 拓扑定序 + 合法性校验（空输入/未分配缓冲在此报错，而非 forward 段错误）+ 首层 dX 死代码消除。
+
 ## 训练示例
 
 ### NPU 后端（默认）
@@ -107,15 +126,20 @@ int main() {
     auto labels = Tensor::create({B}, DType::Int32);
 
     Graph g;
-    auto c1  = g.add_op(std::make_shared<Conv2D>(1, 8, 3, 1, 1), {img})[0];
-    auto p1  = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {c1})[0];
-    auto c2  = g.add_op(std::make_shared<Conv2D>(8, 16, 3, 1, 1), {p1})[0];
-    auto p2  = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {c2})[0];
-    auto f   = g.add_op(std::make_shared<Flatten>(), {p2})[0];
-    auto fc1 = g.add_op(std::make_shared<Linear>(16*7*7, 128, true, true), {f})[0];
-    auto fc2 = g.add_op(std::make_shared<Linear>(128, 10, true, false), {fc1})[0];
-    auto lt  = g.add_op(std::make_shared<SoftmaxCrossEntropy>(), {fc2, labels})[0];
+    // 链式构图：线性主干一条链；多输入的损失层用 add()
+    auto logits = g.chain(img)
+                    .then<Conv2D>(1, 8, 3, 1, 1)
+                    .then<MaxPool2D>(2, 2, 0)
+                    .then<Conv2D>(8, 16, 3, 1, 1)
+                    .then<MaxPool2D>(2, 2, 0)
+                    .then<Flatten>()
+                    .then<Linear>(16*7*7, 128, true, true)
+                    .then<Linear>(128, 10, true, false)
+                    .out();
+    auto lt = g.add(std::make_shared<SoftmaxCrossEntropy>(), logits, labels);
     g.build();
+    g.train();              // 训练模式（默认）；推理时 g.eval()
+    std::cout << g.summary();  // 可选：打印各层类型/连接/输出形状
 
     SGD sgd(0.01f, 0.9f, 1e-4f);
 
