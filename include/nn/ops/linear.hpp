@@ -32,12 +32,17 @@ class Linear : public Op {
 
     // 权重转置 (GPU 常驻 DMA-BUF)
     Tensor::Ptr WT_;
+    Tensor::Ptr fwd_cache_;
+    Tensor::Ptr bwd_cache_;
 
 public:
     Linear(int in_features, int out_features, bool bias = true, bool relu = true);
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;
+    std::vector<Tensor::Ptr> infer_output_shapes(const std::vector<Tensor::Ptr>& inputs) override {
+        return {Tensor::create({inputs[0]->dim(0), out_features_}, DType::Float16)};
+    }
     void optimizer_step(float lr, float momentum, float weight_decay) override;
 
     // 供 SGD 使用的维度信息

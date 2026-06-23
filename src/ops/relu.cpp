@@ -12,12 +12,16 @@ ReLU::ReLU() {
 
 std::vector<Tensor::Ptr> ReLU::forward(const std::vector<Tensor::Ptr>& inputs) {
     auto& in = inputs[0];
-    auto out = Tensor::create(in->shape(), in->dtype());
+    int N = in->numel();
+    // 复用输出张量缓存
+    if (!fwd_cache_ || fwd_cache_->numel() != N || fwd_cache_->dtype() != in->dtype()) {
+        fwd_cache_ = Tensor::create(in->shape(), in->dtype());
+    }
+    auto out = fwd_cache_;
 
     auto& dev = Device::instance();
     if (dev.gpu_ok() && in->dtype() == DType::Float16) {
         cl_kernel k = dev.get_kernel("relu_fwd");
-        int N = in->numel();
 
         dev.acquire(*in);
         dev.acquire(*out);
@@ -34,7 +38,6 @@ std::vector<Tensor::Ptr> ReLU::forward(const std::vector<Tensor::Ptr>& inputs) {
         dev.release(*out);
     } else {
         // CPU fallback
-        int N = in->numel();
         if (in->dtype() == DType::Float32) {
             auto* src = in->f32(); auto* dst = out->f32();
             for (int i = 0; i < N; i++) dst[i] = src[i] > 0.0f ? src[i] : 0.0f;

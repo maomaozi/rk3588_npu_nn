@@ -41,7 +41,11 @@ std::vector<Tensor::Ptr> BatchNorm2D::forward(const std::vector<Tensor::Ptr>& in
     int NHW = N * H * W;
     int total = C * NHW;
 
-    auto out = Tensor::create(in->shape(), in->dtype());
+    if (!fwd_cache_ || fwd_cache_->dim(0) != N || fwd_cache_->dim(1) != C
+        || fwd_cache_->dtype() != in->dtype()) {
+        fwd_cache_ = Tensor::create(in->shape(), in->dtype());
+    }
+    auto out = fwd_cache_;
     auto mean_buf = Tensor::create({C}, DType::Float32);
     auto var_buf  = Tensor::create({C}, DType::Float32);
 

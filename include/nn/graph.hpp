@@ -71,9 +71,10 @@ private:
 
     struct Node {
         OpPtr op;
-        std::vector<Tensor::Ptr> inputs;
-        std::vector<Tensor::Ptr> outputs;       // forward 结果
-        std::vector<Tensor::Ptr> grad_inputs;   // backward 结果
+        std::vector<Tensor::Ptr> orig_inputs;            // add_op 时传入的原始输入
+        std::vector<std::pair<int,int>> input_sources;   // 每个输入的来源 (node_idx, out_idx)，(-1,-1) 表示外部输入
+        std::vector<Tensor::Ptr> outputs;                // add_op 时创建的占位符，forward() 后持有实际输出
+        std::vector<Tensor::Ptr> grad_inputs;            // backward 结果
     };
     std::vector<Node> nodes_;
 };

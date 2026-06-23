@@ -67,9 +67,11 @@ std::vector<Tensor::Ptr> SoftmaxCrossEntropy::forward(const std::vector<Tensor::
     saved_for_backward_.clear();
     saved_for_backward_.push_back(logits);
 
-    auto loss_tensor = Tensor::create({1}, DType::Float32);
-    loss_tensor->f32()[0] = loss_;
-    return {loss_tensor};
+    if (!fwd_cache_) {
+        fwd_cache_ = Tensor::create({1}, DType::Float32);
+    }
+    fwd_cache_->f32()[0] = loss_;
+    return {fwd_cache_};
 }
 
 std::vector<Tensor::Ptr> SoftmaxCrossEntropy::backward(const std::vector<Tensor::Ptr>& grad_outputs) {

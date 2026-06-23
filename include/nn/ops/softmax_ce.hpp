@@ -17,6 +17,7 @@ namespace nn {
 class SoftmaxCrossEntropy : public Op {
     float loss_ = 0.0f;
     float accuracy_ = 0.0f;
+    Tensor::Ptr fwd_cache_;
 
 public:
     SoftmaxCrossEntropy();
@@ -26,6 +27,9 @@ public:
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;
+    std::vector<Tensor::Ptr> infer_output_shapes(const std::vector<Tensor::Ptr>& inputs) override {
+        return {Tensor::create({1}, DType::Float32)};
+    }
 };
 
 } // namespace nn

@@ -17,7 +17,10 @@ std::vector<Tensor::Ptr> Dropout::forward(const std::vector<Tensor::Ptr>& inputs
     auto& in = inputs[0];
     int N = in->numel();
 
-    auto out = Tensor::create(in->shape(), in->dtype());
+    if (!fwd_cache_ || fwd_cache_->numel() != N || fwd_cache_->dtype() != in->dtype()) {
+        fwd_cache_ = Tensor::create(in->shape(), in->dtype());
+    }
+    auto out = fwd_cache_;
 
     if (!training_) {
         // 推理模式：直通

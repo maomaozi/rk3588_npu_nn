@@ -33,4 +33,11 @@ void Op::optimizer_step(float lr, float momentum, float weight_decay) {
     // 默认空实现：无参数算子不需要更新
 }
 
+std::vector<Tensor::Ptr> Op::infer_output_shapes(
+    const std::vector<Tensor::Ptr>& inputs) {
+    // 默认回退：调用 forward() 获取形状（会启动 GPU 内核）
+    // 各子类应 override 为纯 CPU 计算
+    return forward(inputs);
+}
+
 } // namespace nn

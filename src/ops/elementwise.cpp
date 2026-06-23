@@ -12,10 +12,13 @@ Add::Add() { name_ = "add"; }
 
 std::vector<Tensor::Ptr> Add::forward(const std::vector<Tensor::Ptr>& inputs) {
     auto& a = inputs[0], &b = inputs[1];
-    auto out = Tensor::create(a->shape(), a->dtype());
+    int N = a->numel();
+    if (!fwd_cache_ || fwd_cache_->numel() != N || fwd_cache_->dtype() != a->dtype()) {
+        fwd_cache_ = Tensor::create(a->shape(), a->dtype());
+    }
+    auto out = fwd_cache_;
 
     auto& dev = Device::instance();
-    int N = a->numel();
 
     if (dev.gpu_ok() && a->dtype() == DType::Float16) {
         cl_kernel k = dev.get_kernel("add_fwd");
@@ -56,10 +59,13 @@ Mul::Mul() { name_ = "mul"; }
 
 std::vector<Tensor::Ptr> Mul::forward(const std::vector<Tensor::Ptr>& inputs) {
     auto& a = inputs[0], &b = inputs[1];
-    auto out = Tensor::create(a->shape(), a->dtype());
+    int N = a->numel();
+    if (!fwd_cache_ || fwd_cache_->numel() != N || fwd_cache_->dtype() != a->dtype()) {
+        fwd_cache_ = Tensor::create(a->shape(), a->dtype());
+    }
+    auto out = fwd_cache_;
 
     auto& dev = Device::instance();
-    int N = a->numel();
 
     if (dev.gpu_ok() && inputs[0]->dtype() == DType::Float16) {
         cl_kernel k = dev.get_kernel("mul_fwd");

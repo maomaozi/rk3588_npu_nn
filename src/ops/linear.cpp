@@ -54,7 +54,10 @@ std::vector<Tensor::Ptr> Linear::forward(const std::vector<Tensor::Ptr>& inputs)
     int Kp = up(in_features_, 32);
     int Np = up(out_features_, 16);
 
-    auto out = Tensor::create({B, out_features_}, DType::Float16);
+    if (!fwd_cache_ || fwd_cache_->dim(0) != B || fwd_cache_->dim(1) != out_features_) {
+        fwd_cache_ = Tensor::create({B, out_features_}, DType::Float16);
+    }
+    auto out = fwd_cache_;
 
     auto& dev = Device::instance();
     auto W = params_[0];
@@ -211,7 +214,10 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
         npu_->dx_key = dx_key;
     }
 
-    auto gi = Tensor::create({B, in_features_}, DType::Float16);
+    if (!bwd_cache_ || bwd_cache_->dim(0) != B || bwd_cache_->dim(1) != in_features_) {
+        bwd_cache_ = Tensor::create({B, in_features_}, DType::Float16);
+    }
+    auto gi = bwd_cache_;
 
     if (npu_->dx && npu_->dx->ok) {
         // GPU: packA_nat(go) → dX.dA

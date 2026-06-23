@@ -35,7 +35,10 @@ std::vector<Tensor::Ptr> MaxPool2D::forward(const std::vector<Tensor::Ptr>& inpu
     else if (nd == 3) out_shape = {total_C, OH_, OW_};
     else out_shape = {OH_, OW_};
 
-    auto out = Tensor::create(out_shape, in->dtype());
+    if (!fwd_cache_ || fwd_cache_->shape() != out_shape || fwd_cache_->dtype() != in->dtype()) {
+        fwd_cache_ = Tensor::create(out_shape, in->dtype());
+    }
+    auto out = fwd_cache_;
     auto am  = Tensor::create({total_C, OH_, OW_}, DType::Int32);  // argmax
 
     auto& dev = Device::instance();
@@ -107,7 +110,11 @@ std::vector<Tensor::Ptr> MaxPool2D::backward(const std::vector<Tensor::Ptr>& gra
 
     int OH_ = OH(H), OW_ = OW(W);
 
-    auto gi = Tensor::create(in->shape(), go->dtype());
+    auto in_shape = in->shape();
+    if (!bwd_cache_ || bwd_cache_->shape() != in_shape || bwd_cache_->dtype() != go->dtype()) {
+        bwd_cache_ = Tensor::create(in_shape, go->dtype());
+    }
+    auto gi = bwd_cache_;
 
     auto& dev = Device::instance();
     if (dev.gpu_ok() && go->dtype() == DType::Float16) {

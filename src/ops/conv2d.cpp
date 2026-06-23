@@ -51,7 +51,11 @@ std::vector<Tensor::Ptr> Conv2D::forward(const std::vector<Tensor::Ptr>& inputs)
     int Kp = up(Kdim_, 32);
     int Np = up(Nt, 16);
 
-    auto out = Tensor::create({B, out_channels_, OH_, OW_}, DType::Float16);
+    if (!fwd_cache_ || fwd_cache_->dim(0) != B || fwd_cache_->dim(1) != out_channels_
+        || fwd_cache_->dim(2) != OH_ || fwd_cache_->dim(3) != OW_) {
+        fwd_cache_ = Tensor::create({B, out_channels_, OH_, OW_}, DType::Float16);
+    }
+    auto out = fwd_cache_;
 
     auto& dev = Device::instance();
     auto W = params_[0];
@@ -192,7 +196,11 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
         npu_->dx_key = dx_key;
     }
 
-    auto gi = Tensor::create({B, Ci, H_, W_}, DType::Float16);
+    if (!bwd_cache_ || bwd_cache_->dim(0) != B || bwd_cache_->dim(1) != Ci
+        || bwd_cache_->dim(2) != H_ || bwd_cache_->dim(3) != W_) {
+        bwd_cache_ = Tensor::create({B, Ci, H_, W_}, DType::Float16);
+    }
+    auto gi = bwd_cache_;
 
     if (npu_->dx && npu_->dx->ok) {
         // GPU: packA_nat(WT) → dX.dA

@@ -17,6 +17,7 @@ class BatchNorm2D : public Op {
     // running_mean / running_var 用于推理
     Tensor::Ptr running_mean_;
     Tensor::Ptr running_var_;
+    Tensor::Ptr fwd_cache_;
 
     // 前向中间结果 (saved for backward)
     // 各通道 mean, var, inv_std, x_hat 保存在临时 GPU buffer 中
@@ -26,6 +27,9 @@ public:
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;
+    std::vector<Tensor::Ptr> infer_output_shapes(const std::vector<Tensor::Ptr>& inputs) override {
+        return {Tensor::create(inputs[0]->shape(), inputs[0]->dtype())};
+    }
     void optimizer_step(float lr, float momentum, float weight_decay) override;
 };
 

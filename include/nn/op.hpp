@@ -48,6 +48,14 @@ public:
     virtual std::vector<Tensor::Ptr> backward(
         const std::vector<Tensor::Ptr>& grad_outputs) = 0;
 
+    /// 推断输出张量形状（纯 CPU，不启动 GPU 内核）
+    /// 用于 Graph 惰性构建：add_op 阶段无需真正执行前向，仅创建正确形状的占位符
+    /// 默认实现调用 forward() 取形状；各子类应 override 为 CPU-only 计算
+    /// @param inputs 输入张量列表（仅使用 shape/dtype 信息）
+    /// @return 输出占位符张量列表（正确形状，未初始化数据）
+    virtual std::vector<Tensor::Ptr> infer_output_shapes(
+        const std::vector<Tensor::Ptr>& inputs);
+
     /// 清零所有梯度
     virtual void zero_grad();
 

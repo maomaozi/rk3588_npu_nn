@@ -30,6 +30,8 @@ class Conv2D : public Op {
 
     // 权重转置 WT[Kdim][up(Co,32)] (GPU 常驻 DMA-BUF)
     Tensor::Ptr WT_;
+    Tensor::Ptr fwd_cache_;
+    Tensor::Ptr bwd_cache_;
 
 public:
     /// @param in_c  输入通道数
@@ -44,6 +46,10 @@ public:
 
     std::vector<Tensor::Ptr> forward(const std::vector<Tensor::Ptr>& inputs) override;
     std::vector<Tensor::Ptr> backward(const std::vector<Tensor::Ptr>& grad_outputs) override;
+    std::vector<Tensor::Ptr> infer_output_shapes(const std::vector<Tensor::Ptr>& inputs) override {
+        auto& in = inputs[0];
+        return {Tensor::create({in->dim(0), out_channels_, OH(in->dim(2)), OW(in->dim(3))}, DType::Float16)};
+    }
     void optimizer_step(float lr, float momentum, float weight_decay) override;
 
     // 供 SGD 使用的维度信息

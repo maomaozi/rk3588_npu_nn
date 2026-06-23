@@ -1,5 +1,11 @@
 /**
  * Graph 实现 —— 计算图拓扑排序与前向/反向执行
+ *
+ * 设计要点:
+ * - add_op 执行一次前向以获取输出形状（数据值在 forward() 中被覆写）
+ * - 记录 input_sources 建立节点间数据流关系，修复多输入节点连接
+ * - forward 根据 input_sources 重建输入，执行后原地覆写输出张量
+ * - backward 末尾强制 clFinish，确保 GPU 梯度写完后再 SGD
  */
 #include "nn/graph.hpp"
 #include "nn/device.hpp"
@@ -12,11 +18,31 @@ namespace nn {
 std::vector<Tensor::Ptr> Graph::add_op(OpPtr op, const std::vector<Tensor::Ptr>& inputs) {
     Node node;
     node.op = op;
-    node.inputs = inputs;
-    // 不在此处 eagerly forward —— 延迟到 build() 后由 forward() 统一执行
-    // 但为了链式 API 能获取输出形状，运行一次"干跑"来确定输出 tensor 的形状
-    // 这里使用 forward() 来获取输出形状，之后 forward() 会重新运行
-    node.outputs = op->forward(inputs);
+    node.orig_inputs = inputs;
+
+    // 确定每个输入的来源（producer node index, output index）
+    // 逆序遍历节点，优先匹配最近的输出
+    for (auto& inp : inputs) {
+        bool found = false;
+        for (int j = static_cast<int>(nodes_.size()) - 1; j >= 0; j--) {
+            for (int k = 0; k < static_cast<int>(nodes_[j].outputs.size()); k++) {
+                if (inp == nodes_[j].outputs[k]) {
+                    node.input_sources.push_back({j, k});
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (!found) {
+            node.input_sources.push_back({-1, -1});  // 外部输入
+        }
+    }
+
+    // 仅推断输出形状（纯 CPU，不启动 GPU 内核）
+    // 数据将在 forward() 中被覆写
+    node.outputs = op->infer_output_shapes(inputs);
+
     nodes_.push_back(node);
     ops_.push_back(op);
     return node.outputs;
@@ -27,15 +53,31 @@ void Graph::build() {
 }
 
 void Graph::forward() {
-    // 线性图：每个节点的输出成为下一个节点的输入
-    // 重新运行所有节点，确保数据流正确传播
     for (size_t i = 0; i < nodes_.size(); i++) {
-        nodes_[i].outputs = nodes_[i].op->forward(nodes_[i].inputs);
-        // 传播输出到下游节点
-        if (i + 1 < nodes_.size() && !nodes_[i].outputs.empty()) {
-            // 简化：将当前输出连接到下一个节点的第一个输入
-            if (!nodes_[i + 1].inputs.empty()) {
-                nodes_[i + 1].inputs[0] = nodes_[i].outputs[0];
+        // 根据 input_sources 重建运行时输入 —— 修复多输入节点连接
+        std::vector<Tensor::Ptr> runtime_inputs;
+        runtime_inputs.reserve(nodes_[i].orig_inputs.size());
+
+        for (size_t j = 0; j < nodes_[i].orig_inputs.size(); j++) {
+            auto [src_node, src_out] = nodes_[i].input_sources[j];
+            if (src_node >= 0) {
+                // 来自上游节点的输出 —— 使用 forward 后的实际张量
+                runtime_inputs.push_back(nodes_[src_node].outputs[src_out]);
+            } else {
+                // 外部输入（数据标签等）—— 保持原始引用
+                runtime_inputs.push_back(nodes_[i].orig_inputs[j]);
+            }
+        }
+
+        // 执行前向
+        auto actual = nodes_[i].op->forward(runtime_inputs);
+
+        // 将实际输出数据原地覆写到原始输出张量中
+        // 这样用户持有的 Tensor::Ptr 引用（c1, r1, f 等）会看到正确数据
+        // 配合张量缓存：若 actual 复用同一 DmaBuf，跳过冗余拷贝
+        for (size_t k = 0; k < actual.size() && k < nodes_[i].outputs.size(); k++) {
+            if (nodes_[i].outputs[k]->shared_buf() != actual[k]->shared_buf()) {
+                *nodes_[i].outputs[k] = *actual[k];
             }
         }
     }
