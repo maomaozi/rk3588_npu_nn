@@ -58,6 +58,7 @@ int main(){
     Buf A,Bb,C,IMG,OUT,AM;
     size_t big = (size_t)128*100352*4; // ~51MB 充裕
     A.make(big); Bb.make(big); C.make(big); IMG.make(big); OUT.make(big); AM.make(big);
+    { int* nd=AM.db.i32(); for(int n=0;n<128;n++){ nd[n*3]=n/9; nd[n*3+1]=(n/3)%3; nd[n*3+2]=n%3; } } // ndec (k=3)
 
     printf("%-18s %-28s %12s %10s\n","kernel","size(MNIST layer)","threads","ms");
     printf("------------------------------------------------------------------------\n");
@@ -69,11 +70,11 @@ int main(){
     { int B=128,Ci=1,H=28,W=28,k=3,s=1,p=1,OH=28,OW=28,Co=8;
       int Kdim=Ci*k*k, Nt=B*OH*OW, Kp=up(Kdim,32), Np=up(Nt,16), NtA=up(Nt,32), Klw=up(Kdim,16), OCp=up(Co,32);
       // im2col_nat
-      { size_t gs[2]={(size_t)Kp,(size_t)Np};
+      { size_t gs[2]={(size_t)Kdim,(size_t)Np};   // 生产 grid: 仅有效 K
         double ms=run_kernel("im2col_nat",2,gs,[&](cl_kernel kk,int&idx){
           setM(kk,idx,IMG.m); setM(kk,idx,Bb.m);
           int ar[]={B,Ci,H,W,k,k,s,p,OH,OW,Kdim,Nt,Kp,Np,Kp/32}; setI(kk,idx,ar,15);});
-        report("im2col_nat","conv1 fwd",(long)Kp*Np,ms); }
+        report("im2col_nat","conv1 fwd",(long)Kdim*Np,ms); }
       // scatter_nat
       { size_t gs[2]={(size_t)(OH*OW),(size_t)(B*Co)};
         double ms=run_kernel("scatter_nat",2,gs,[&](cl_kernel kk,int&idx){
@@ -85,10 +86,10 @@ int main(){
           setM(kk,idx,OUT.m); setM(kk,idx,A.m); int ar[]={B,Co,OH,OW,NtA}; setI(kk,idx,ar,5);});
         report("gather_nat","conv1 dW",(long)NtA*Co,ms); }
       // im2col_t_nat (dW)
-      { size_t gs[2]={(size_t)NtA,(size_t)Klw};
+      { size_t gs[2]={(size_t)Nt,(size_t)Kdim};
         double ms=run_kernel("im2col_t_nat",2,gs,[&](cl_kernel kk,int&idx){
-          setM(kk,idx,IMG.m); setM(kk,idx,Bb.m);
-          int ar[]={B,Ci,H,W,k,k,s,p,OH,OW,Kdim,Nt,NtA,Klw}; setI(kk,idx,ar,14);});
+          setM(kk,idx,IMG.m); setM(kk,idx,Bb.m); setM(kk,idx,AM.m);
+          int ar[]={B,Ci,H,W,s,p,OH,OW,Nt,NtA,Klw}; setI(kk,idx,ar,11);});
         report("im2col_t_nat","conv1 dW",(long)NtA*Klw,ms); }
       // gatherB_nat (dX)
       { size_t gs[2]={(size_t)OCp,(size_t)Np};
@@ -106,19 +107,19 @@ int main(){
     // ===== Conv2: Ci=8,H=W=14,k=3,s=1,p=1, B=128 =====
     { int B=128,Ci=8,H=14,W=14,k=3,s=1,p=1,OH=14,OW=14,Co=16;
       int Kdim=Ci*k*k, Nt=B*OH*OW, Kp=up(Kdim,32), Np=up(Nt,16), NtA=up(Nt,32), Klw=up(Kdim,16), OCp=up(Co,32);
-      { size_t gs[2]={(size_t)Kp,(size_t)Np};
+      { size_t gs[2]={(size_t)Kdim,(size_t)Np};   // 生产 grid: 仅有效 K
         double ms=run_kernel("im2col_nat",2,gs,[&](cl_kernel kk,int&idx){
           setM(kk,idx,IMG.m); setM(kk,idx,Bb.m);
           int ar[]={B,Ci,H,W,k,k,s,p,OH,OW,Kdim,Nt,Kp,Np,Kp/32}; setI(kk,idx,ar,15);});
-        report("im2col_nat","conv2 fwd",(long)Kp*Np,ms); }
+        report("im2col_nat","conv2 fwd",(long)Kdim*Np,ms); }
       { size_t gs[2]={(size_t)(OH*OW),(size_t)(B*Co)};
         double ms=run_kernel("scatter_nat",2,gs,[&](cl_kernel kk,int&idx){
           setM(kk,idx,C.m); setM(kk,idx,OUT.m); int ar[]={B,Co,OH,OW}; setI(kk,idx,ar,4);});
         report("scatter_nat","conv2 fwd",(long)(OH*OW)*(B*Co),ms); }
-      { size_t gs[2]={(size_t)NtA,(size_t)Klw};
+      { size_t gs[2]={(size_t)Nt,(size_t)Kdim};
         double ms=run_kernel("im2col_t_nat",2,gs,[&](cl_kernel kk,int&idx){
-          setM(kk,idx,IMG.m); setM(kk,idx,Bb.m);
-          int ar[]={B,Ci,H,W,k,k,s,p,OH,OW,Kdim,Nt,NtA,Klw}; setI(kk,idx,ar,14);});
+          setM(kk,idx,IMG.m); setM(kk,idx,Bb.m); setM(kk,idx,AM.m);
+          int ar[]={B,Ci,H,W,s,p,OH,OW,Nt,NtA,Klw}; setI(kk,idx,ar,11);});
         report("im2col_t_nat","conv2 dW",(long)NtA*Klw,ms); }
       { size_t gs[2]={(size_t)OCp,(size_t)Np};
         double ms=run_kernel("gatherB_nat",2,gs,[&](cl_kernel kk,int&idx){

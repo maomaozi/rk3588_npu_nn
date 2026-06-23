@@ -60,6 +60,7 @@ public:
     void optimizer_step(float lr, float momentum, float weight_decay) override;
     void adam_step(float lr, float beta1, float beta2, float eps,
                    float weight_decay, float bc1, float bc2) override;
+    void sync_derived_weights() override;
 
     // 供 SGD 使用的维度信息
     int in_channels()  const { return in_channels_; }

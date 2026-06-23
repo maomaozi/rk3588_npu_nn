@@ -16,6 +16,10 @@ compile_commands.json
 CTestTestfile.cmake
 Makefile
 
+# CTest 运行产物
+Testing/
+DartConfiguration.tcl
+
 # Ninja
 .ninja_deps
 .ninja_log

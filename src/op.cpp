@@ -49,6 +49,20 @@ void Op::adam_step(float lr, float beta1, float beta2, float eps,
     // 默认空实现：无参数算子不需要更新
 }
 
+void Op::ensure_master() {
+    if (master_.size() == params_.size()) return;
+    master_.clear();
+    for (auto& p : params_) {
+        auto m = Tensor::create(p->shape(), DType::Float32);
+        // 从当前 fp16 权重 cast 初始化（调用时机在优化器步开头，GPU 已 idle，host 可读）
+        int n = p->numel();
+        auto* src = p->f16();
+        auto* dst = m->f32();
+        for (int k = 0; k < n; k++) dst[k] = (float)src[k];
+        master_.push_back(m);
+    }
+}
+
 std::vector<Tensor::Ptr> Op::infer_output_shapes(
     const std::vector<Tensor::Ptr>& inputs) {
     // 默认回退：调用 forward() 获取形状（会启动 GPU 内核）

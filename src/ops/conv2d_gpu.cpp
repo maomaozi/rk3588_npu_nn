@@ -188,6 +188,7 @@ std::vector<Tensor::Ptr> Conv2dGpu::backward(const std::vector<Tensor::Ptr>& gra
 void Conv2dGpu::optimizer_step(float lr, float momentum, float weight_decay) {
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
+    ensure_master();
 
     auto& W  = params_[0];
     auto& dW = grad_params_[0];
@@ -198,11 +199,12 @@ void Conv2dGpu::optimizer_step(float lr, float momentum, float weight_decay) {
     // sgd_w (无 wt_build，GPU 路径不需要转置)
     {
         cl_kernel k = dev.get_kernel("sgd_w");
-        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*vW);
+        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*vW); dev.acquire(*master_[0]);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
+        detail::sArg(k, idx, master_[0]->gpu_buf());
         int ar[] = {rows, cols, cols};  // stride = cols (无 padding)
         detail::sInt(k, idx, ar, 3);
         detail::sVal(k, idx, lr);
@@ -210,7 +212,7 @@ void Conv2dGpu::optimizer_step(float lr, float momentum, float weight_decay) {
         detail::sVal(k, idx, weight_decay);
         size_t gs = rows * cols;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*W); dev.release(*dW); dev.release(*vW);
+        dev.release(*W); dev.release(*dW); dev.release(*vW); dev.release(*master_[0]);
     }
 }
 
@@ -219,6 +221,7 @@ void Conv2dGpu::adam_step(float lr, float beta1, float beta2, float eps,
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
     ensure_adam_state();
+    ensure_master();
 
     auto& W  = params_[0];
     auto& dW = grad_params_[0];
@@ -228,12 +231,13 @@ void Conv2dGpu::adam_step(float lr, float beta1, float beta2, float eps,
 
     {
         cl_kernel k = dev.get_kernel("adam_w");
-        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*mW); dev.acquire(*vW);
+        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*mW); dev.acquire(*vW); dev.acquire(*master_[0]);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, mW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
+        detail::sArg(k, idx, master_[0]->gpu_buf());
         int ar[] = {rows, cols, cols};   // stride = cols (无 padding)
         detail::sInt(k, idx, ar, 3);
         detail::sVal(k, idx, lr);   detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
@@ -241,7 +245,7 @@ void Conv2dGpu::adam_step(float lr, float beta1, float beta2, float eps,
         detail::sVal(k, idx, bc1);  detail::sVal(k, idx, bc2);
         size_t gs = (size_t)rows * cols;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*W); dev.release(*dW); dev.release(*mW); dev.release(*vW);
+        dev.release(*W); dev.release(*dW); dev.release(*mW); dev.release(*vW); dev.release(*master_[0]);
     }
 }
 

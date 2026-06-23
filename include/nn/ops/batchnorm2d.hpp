@@ -33,6 +33,14 @@ public:
     void optimizer_step(float lr, float momentum, float weight_decay) override;
     void adam_step(float lr, float beta1, float beta2, float eps,
                    float weight_decay, float bc1, float bc2) override;
+
+    // running_mean/var 随权重一同保存，保证加载后推理(eval)正确
+    std::vector<Tensor::Ptr> persistent_buffers() override {
+        std::vector<Tensor::Ptr> out;
+        if (running_mean_) out.push_back(running_mean_);
+        if (running_var_)  out.push_back(running_var_);
+        return out;
+    }
 };
 
 } // namespace nn

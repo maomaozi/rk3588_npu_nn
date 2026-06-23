@@ -268,32 +268,41 @@ __kernel void bn_bwd(__global const half* grad_out, __global const half* in,
 
 // ──── SGD / 权重维护 ────
 
+// 权重以 fp32 主副本(master)为准, 计算权重 W(fp16) 每步由 master cast 得到。
+// master 与 W 同布局(同 Wstride padding), 故索引同为 wi。
 __kernel void sgd_w(__global half* W, __global float* dW, __global float* vW,
+                    __global float* master,
                     int rows, int cols, int Wstride,
                     float lr, float mom, float wd) {
     int i = get_global_id(0);
     if (i >= rows * cols) return;
     int r = i / cols, c = i % cols, wi = r * Wstride + c;
-    float g = dW[i] + wd * (float)W[wi];
+    float w = master[wi];
+    float g = dW[i] + wd * w;
     float v = mom * vW[i] + g;
     vW[i] = v;
-    W[wi] = (half)((float)W[wi] - lr * v);
+    float nw = w - lr * v;
+    master[wi] = nw;
+    W[wi] = (half)nw;
     dW[i] = 0;
 }
 
 __kernel void sgd_bias(__global half* b, __global float* db,
-                       __global float* vb, int n, float lr, float mom) {
+                       __global float* vb, __global float* master,
+                       int n, float lr, float mom) {
     int o = get_global_id(0);
     if (o >= n) return;
     float v = mom * vb[o] + db[o];
     vb[o] = v;
-    b[o] = (half)((float)b[o] - lr * v);
+    float nw = master[o] - lr * v;
+    master[o] = nw;
+    b[o] = (half)nw;
     db[o] = 0;
 }
 
-// 融合 sgd_w + wt_build: SGD 更新权重后直接写入转置
+// 融合 sgd_w + wt_build: 更新 master + 计算权重 W + 转置 WT
 __kernel void sgd_wt_fuse(__global half* W, __global float* dW, __global float* vW,
-                           __global half* WT,
+                           __global float* master, __global half* WT,
                            int rows, int cols, int Wstride, int WTstride,
                            float lr, float mom, float wd) {
     int c = get_global_id(0), r = get_global_id(1);
@@ -301,14 +310,15 @@ __kernel void sgd_wt_fuse(__global half* W, __global float* dW, __global float* 
     int idx = r * cols + c;
     int wi = r * Wstride + c;
 
-    float g = dW[idx] + wd * (float)W[wi];
+    float w = master[wi];
+    float g = dW[idx] + wd * w;
     float v = mom * vW[idx] + g;
     vW[idx] = v;
-    half new_w = (half)((float)W[wi] - lr * v);
+    float nw = w - lr * v;
+    master[wi] = nw;
+    half new_w = (half)nw;
     W[wi] = new_w;
     dW[idx] = 0;
-
-    // 直接写转置
     WT[c * WTstride + r] = new_w;
 }
 
@@ -863,7 +873,8 @@ __kernel void ce_prob_fwd(__global const half* probs,  // [B,C] 概率
 
 // 融合 adam + wt_build (Linear/Conv2D NPU 路径): 更新 W 并写转置
 __kernel void adam_wt_fuse(__global half* W, __global float* dW,
-                           __global float* mW, __global float* vW, __global half* WT,
+                           __global float* mW, __global float* vW,
+                           __global float* master, __global half* WT,
                            int rows, int cols, int Wstride, int WTstride,
                            float lr, float b1, float b2, float eps, float wd,
                            float bc1, float bc2) {
@@ -871,41 +882,45 @@ __kernel void adam_wt_fuse(__global half* W, __global float* dW,
     if (r >= rows || c >= cols) return;
     int idx = r * cols + c;
     int wi  = r * Wstride + c;
-    float w = (float)W[wi];
+    float w = master[wi];
     float g = dW[idx] + wd * w;
     float m = b1 * mW[idx] + (1.0f - b1) * g;
     float v = b2 * vW[idx] + (1.0f - b2) * g * g;
     mW[idx] = m; vW[idx] = v;
     float mhat = m / bc1;
     float vhat = v / bc2;
-    half nw = (half)(w - lr * mhat / (sqrt(vhat) + eps));
-    W[wi] = nw;
+    float nw = w - lr * mhat / (sqrt(vhat) + eps);
+    master[wi] = nw;
+    half hw = (half)nw;
+    W[wi] = hw;
     dW[idx] = 0;
-    WT[c * WTstride + r] = nw;
+    WT[c * WTstride + r] = hw;
 }
 
 // adam 更新 W (GPU 路径, 无转置)
 __kernel void adam_w(__global half* W, __global float* dW,
-                     __global float* mW, __global float* vW,
+                     __global float* mW, __global float* vW, __global float* master,
                      int rows, int cols, int Wstride,
                      float lr, float b1, float b2, float eps, float wd,
                      float bc1, float bc2) {
     int i = get_global_id(0);
     if (i >= rows * cols) return;
     int r = i / cols, c = i % cols, wi = r * Wstride + c;
-    float w = (float)W[wi];
+    float w = master[wi];
     float g = dW[i] + wd * w;
     float m = b1 * mW[i] + (1.0f - b1) * g;
     float v = b2 * vW[i] + (1.0f - b2) * g * g;
     mW[i] = m; vW[i] = v;
     float mhat = m / bc1, vhat = v / bc2;
-    W[wi] = (half)(w - lr * mhat / (sqrt(vhat) + eps));
+    float nw = w - lr * mhat / (sqrt(vhat) + eps);
+    master[wi] = nw;
+    W[wi] = (half)nw;
     dW[i] = 0;
 }
 
 // adam 更新 bias / gamma / beta (1D 连续, 无权重衰减, 与 sgd_bias 对齐)
 __kernel void adam_bias(__global half* b, __global float* db,
-                        __global float* mb, __global float* vb,
+                        __global float* mb, __global float* vb, __global float* master,
                         int n, float lr, float b1, float b2, float eps,
                         float bc1, float bc2) {
     int o = get_global_id(0);
@@ -915,7 +930,9 @@ __kernel void adam_bias(__global half* b, __global float* db,
     float v = b2 * vb[o] + (1.0f - b2) * g * g;
     mb[o] = m; vb[o] = v;
     float mhat = m / bc1, vhat = v / bc2;
-    b[o] = (half)((float)b[o] - lr * mhat / (sqrt(vhat) + eps));
+    float nw = master[o] - lr * mhat / (sqrt(vhat) + eps);
+    master[o] = nw;
+    b[o] = (half)nw;
     db[o] = 0;
 }
 

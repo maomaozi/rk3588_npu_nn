@@ -342,6 +342,7 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
 void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
+    ensure_master();
 
     auto& W  = params_[0];
     auto& dW = grad_params_[0];
@@ -355,11 +356,12 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
     {
         cl_kernel k = dev.get_kernel("sgd_wt_fuse");
         dev.acquire(*W); dev.acquire(*dW); dev.acquire(*vW);
-        dev.acquire(*WT_);
+        dev.acquire(*master_[0]); dev.acquire(*WT_);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
+        detail::sArg(k, idx, master_[0]->gpu_buf());
         detail::sArg(k, idx, WT_->gpu_buf());
         int ar[] = {rows, cols, Wstride, WTstride};
         detail::sInt(k, idx, ar, 4);
@@ -369,7 +371,7 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
         size_t gs[2] = {(size_t)cols, (size_t)rows};
         clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         dev.release(*W); dev.release(*dW); dev.release(*vW);
-        dev.release(*WT_);
+        dev.release(*master_[0]); dev.release(*WT_);
     }
 
     // sgd_bias (偏置无转置，保持独立)
@@ -380,17 +382,18 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
         int n = out_features_;
 
         cl_kernel k = dev.get_kernel("sgd_bias");
-        dev.acquire(*b); dev.acquire(*db); dev.acquire(*vb);
+        dev.acquire(*b); dev.acquire(*db); dev.acquire(*vb); dev.acquire(*master_[1]);
         int idx = 0;
         detail::sArg(k, idx, b->gpu_buf());
         detail::sArg(k, idx, db->gpu_buf());
         detail::sArg(k, idx, vb->gpu_buf());
+        detail::sArg(k, idx, master_[1]->gpu_buf());
         detail::sVal(k, idx, n);
         detail::sVal(k, idx, lr);
         detail::sVal(k, idx, momentum);
         size_t gs = n;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*b); dev.release(*db); dev.release(*vb);
+        dev.release(*b); dev.release(*db); dev.release(*vb); dev.release(*master_[1]);
     }
 
     // 权重已更新，pack 缓存失效
@@ -403,6 +406,7 @@ void Linear::adam_step(float lr, float beta1, float beta2, float eps,
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
     ensure_adam_state();
+    ensure_master();
 
     auto& W  = params_[0];
     auto& dW = grad_params_[0];
@@ -417,12 +421,13 @@ void Linear::adam_step(float lr, float beta1, float beta2, float eps,
     {
         cl_kernel k = dev.get_kernel("adam_wt_fuse");
         dev.acquire(*W); dev.acquire(*dW); dev.acquire(*mW); dev.acquire(*vW);
-        dev.acquire(*WT_);
+        dev.acquire(*master_[0]); dev.acquire(*WT_);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, mW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
+        detail::sArg(k, idx, master_[0]->gpu_buf());
         detail::sArg(k, idx, WT_->gpu_buf());
         int ar[] = {rows, cols, Wstride, WTstride};
         detail::sInt(k, idx, ar, 4);
@@ -432,7 +437,7 @@ void Linear::adam_step(float lr, float beta1, float beta2, float eps,
         size_t gs[2] = {(size_t)cols, (size_t)rows};
         clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         dev.release(*W); dev.release(*dW); dev.release(*mW); dev.release(*vW);
-        dev.release(*WT_);
+        dev.release(*master_[0]); dev.release(*WT_);
     }
 
     if (bias_enabled_ && params_.size() >= 2) {
@@ -442,22 +447,45 @@ void Linear::adam_step(float lr, float beta1, float beta2, float eps,
         auto& vb = state2_[1];
         int n = out_features_;
         cl_kernel k = dev.get_kernel("adam_bias");
-        dev.acquire(*b); dev.acquire(*db); dev.acquire(*mb); dev.acquire(*vb);
+        dev.acquire(*b); dev.acquire(*db); dev.acquire(*mb); dev.acquire(*vb); dev.acquire(*master_[1]);
         int idx = 0;
         detail::sArg(k, idx, b->gpu_buf());
         detail::sArg(k, idx, db->gpu_buf());
         detail::sArg(k, idx, mb->gpu_buf());
         detail::sArg(k, idx, vb->gpu_buf());
+        detail::sArg(k, idx, master_[1]->gpu_buf());
         detail::sVal(k, idx, n);
         detail::sVal(k, idx, lr);  detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
         detail::sVal(k, idx, eps); detail::sVal(k, idx, bc1);   detail::sVal(k, idx, bc2);
         size_t gs = n;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*b); dev.release(*db); dev.release(*mb); dev.release(*vb);
+        dev.release(*b); dev.release(*db); dev.release(*mb); dev.release(*vb); dev.release(*master_[1]);
     }
 
     fwd_pack_valid_ = false;
     dx_pack_valid_  = false;
+}
+
+void Linear::sync_derived_weights() {
+    // 权重被外部写入(如 load_weights)后，重建转置 WT 并使 pack 缓存失效
+    fwd_pack_valid_ = false;
+    dx_pack_valid_  = false;
+    auto& dev = Device::instance();
+    if (!dev.gpu_ok()) return;
+    auto& W = params_[0];
+    int rows = out_features_, cols = in_features_;
+    int Wstride = up(in_features_, 32), WTstride = up(out_features_, 16);
+    cl_kernel k = dev.get_kernel("wt_build");
+    dev.acquire(*W); dev.acquire(*WT_);
+    int idx = 0;
+    detail::sArg(k, idx, W->gpu_buf());
+    detail::sArg(k, idx, WT_->gpu_buf());
+    int ar[] = {rows, cols, Wstride, WTstride};
+    detail::sInt(k, idx, ar, 4);
+    size_t gs[2] = {(size_t)cols, (size_t)rows};
+    clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+    dev.release(*W); dev.release(*WT_);
+    dev.finish();
 }
 
 } // namespace nn

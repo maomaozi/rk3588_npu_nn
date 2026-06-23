@@ -15,6 +15,7 @@
 #include "nn/graph.hpp"
 #include "nn/sgd.hpp"
 #include "nn/adam.hpp"
+#include "nn/serialize.hpp"
 
 // 算子
 #include "nn/ops/relu.hpp"

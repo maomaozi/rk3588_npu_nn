@@ -205,25 +205,28 @@ void BatchNorm2D::optimizer_step(float lr, float momentum, float weight_decay) {
     // gamma/beta 更新使用 sgd_bias-like 逻辑（无 weight decay）
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
+    ensure_master();
 
     for (size_t pi = 0; pi < params_.size(); pi++) {
         auto& p  = params_[pi];
         auto& dp = grad_params_[pi];
         auto& v  = state_[pi];
+        auto& ms = master_[pi];
         int n = p->numel();
 
         cl_kernel k = dev.get_kernel("sgd_bias");
-        dev.acquire(*p); dev.acquire(*dp); dev.acquire(*v);
+        dev.acquire(*p); dev.acquire(*dp); dev.acquire(*v); dev.acquire(*ms);
         int idx = 0;
         detail::sArg(k, idx, p->gpu_buf());
         detail::sArg(k, idx, dp->gpu_buf());
         detail::sArg(k, idx, v->gpu_buf());
+        detail::sArg(k, idx, ms->gpu_buf());
         detail::sVal(k, idx, n);
         detail::sVal(k, idx, lr);
         detail::sVal(k, idx, momentum);
         size_t gs = n;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*p); dev.release(*dp); dev.release(*v);
+        dev.release(*p); dev.release(*dp); dev.release(*v); dev.release(*ms);
     }
 }
 
@@ -232,27 +235,30 @@ void BatchNorm2D::adam_step(float lr, float beta1, float beta2, float eps,
     auto& dev = Device::instance();
     if (!dev.gpu_ok()) return;
     ensure_adam_state();
+    ensure_master();
 
     for (size_t pi = 0; pi < params_.size(); pi++) {
         auto& p  = params_[pi];
         auto& dp = grad_params_[pi];
         auto& m  = state_[pi];
         auto& v  = state2_[pi];
+        auto& ms = master_[pi];
         int n = p->numel();
 
         cl_kernel k = dev.get_kernel("adam_bias");
-        dev.acquire(*p); dev.acquire(*dp); dev.acquire(*m); dev.acquire(*v);
+        dev.acquire(*p); dev.acquire(*dp); dev.acquire(*m); dev.acquire(*v); dev.acquire(*ms);
         int idx = 0;
         detail::sArg(k, idx, p->gpu_buf());
         detail::sArg(k, idx, dp->gpu_buf());
         detail::sArg(k, idx, m->gpu_buf());
         detail::sArg(k, idx, v->gpu_buf());
+        detail::sArg(k, idx, ms->gpu_buf());
         detail::sVal(k, idx, n);
         detail::sVal(k, idx, lr);  detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
         detail::sVal(k, idx, eps); detail::sVal(k, idx, bc1);   detail::sVal(k, idx, bc2);
         size_t gs = n;
         clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*p); dev.release(*dp); dev.release(*m); dev.release(*v);
+        dev.release(*p); dev.release(*dp); dev.release(*m); dev.release(*v); dev.release(*ms);
     }
 }
 

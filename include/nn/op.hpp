@@ -33,6 +33,10 @@ public:
     /// 优化器第二状态（Adam 二阶矩 v，与 params_ 一一对应；SGD 不用，惰性分配）
     std::vector<Tensor::Ptr> state2_;
 
+    /// fp32 主权重（混合精度：优化器在此累积更新，params_ 的 fp16 计算权重每步由它 cast 得到）
+    /// 与 params_ 同形状/同布局；首次优化器步惰性初始化。
+    std::vector<Tensor::Ptr> master_;
+
     /// 前向保存的张量，供反向使用
     /// 调用者应在每次 forward 前 clear，backward 后 clear
     std::vector<Tensor::Ptr> saved_for_backward_;
@@ -76,6 +80,14 @@ public:
     /// 这些节点的 dX 不会被任何上游消费，跳过可省去一次 NPU 往返 + pack/col2im。
     bool needs_input_grad_ = true;
 
+    /// 权重被外部写入后（如 load_weights）重建派生量：转置权重 WT、pack 缓存失效等。
+    /// 默认空实现；Linear/Conv2D 等 override。
+    virtual void sync_derived_weights() {}
+
+    /// 需随权重一同序列化、但非可训练参数的持久缓冲（如 BatchNorm 的 running_mean/var）。
+    /// 默认无；BatchNorm2D override。保存/加载时按其原生 dtype 原样读写。
+    virtual std::vector<Tensor::Ptr> persistent_buffers() { return {}; }
+
     /// 训练/评估模式
     bool training_ = true;
     virtual void train() { training_ = true; }
@@ -88,6 +100,10 @@ protected:
     /// 惰性分配 Adam 二阶矩 state2_（与 state_ 同形状/同布局，置零）。
     /// 含参算子在 adam_step 开头调用一次。
     void ensure_adam_state();
+
+    /// 惰性分配 fp32 主权重 master_（与 params_ 同形状，从当前 fp16 权重 cast 初始化）。
+    /// 含参算子在每次优化器步开头调用；首次建立，之后为空操作。
+    void ensure_master();
 };
 
 using OpPtr = std::shared_ptr<Op>;

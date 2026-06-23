@@ -93,7 +93,33 @@ static void t_diamond() {
     expect(g.node_grad_inputs(0)[0], {2,4,6,8});
 }
 
-// 6) GPU 残差网络收敛冒烟: 残差块(恒等跳连)在固定随机 batch 上过拟合, loss 应大降
+// 6) 乘法合并 (gating 风格): out=Mul(a,a)=a², a fan-out 到两输入, 梯度累加
+static void t_mul_merge() {
+    auto x = vec({1,2,3,4});
+    auto tgt = zeros(4);
+    Graph g;
+    auto a = g.add(std::make_shared<ReLU>(), x);          // node0 = x (>0)
+    auto o = g.add(std::make_shared<Mul>(), a, a);         // node1 = a²  (a fan-out)
+    g.add(std::make_shared<MSELoss>(), o, tgt);            // loss=mean(x⁴)
+    g.build(); g.forward(); g.backward();
+    // dL/dout=2a²/N; Mul 两路各回传 go·a, 累加 → dL/da = 2·(2x²/N)·x = 4x³/N = x³
+    expect(g.node_grad_inputs(0)[0], {1,8,27,64});
+}
+
+// 7) Concat 合并: out=Concat([a;a]), a fan-out 到两段, 反向切分后累加
+static void t_concat_merge() {
+    auto x = vec({1,2,3,4});
+    auto tgt = zeros(8);
+    Graph g;
+    auto a = g.add(std::make_shared<ReLU>(), x);          // node0 = x
+    auto o = g.add(std::make_shared<Concat>(0), a, a);     // node1 = [x;x] (8,)
+    g.add(std::make_shared<MSELoss>(), o, tgt);            // loss=mean([x;x]²)
+    g.build(); g.forward(); g.backward();
+    // dL/dout=2·[x;x]/8=[x;x]/4; 两段切回 a 各 x/4, 累加 → x/2
+    expect(g.node_grad_inputs(0)[0], {0.5f,1.0f,1.5f,2.0f});
+}
+
+// 8) GPU 残差网络收敛冒烟: 残差块(恒等跳连)在固定随机 batch 上过拟合, loss 应大降
 static void t_resnet_block_converges() {
     auto& dev = Device::instance();
     dev.init();
@@ -149,6 +175,8 @@ int main() {
     RUN_TEST(t_residual_fanout,       "residual_fanout_accum");
     RUN_TEST(t_aliasing,              "aliasing_clone");
     RUN_TEST(t_diamond,               "diamond_fanout");
+    RUN_TEST(t_mul_merge,             "mul_merge_fanout");
+    RUN_TEST(t_concat_merge,          "concat_merge_fanout");
     RUN_TEST(t_resnet_block_converges,"resnet_block_converges_gpu");
     std::cout << "\nResults: " << _tests_passed << " passed, "
               << _tests_failed << " failed, " << _tests_skipped << " skipped\n";
