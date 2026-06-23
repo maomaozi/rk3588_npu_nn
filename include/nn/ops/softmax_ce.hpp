@@ -2,13 +2,11 @@
 /**
  * SoftmaxCrossEntropy —— 损失函数
  *
- * 前向: CPU 读回 logits → softmax → cross-entropy → CPU 写回梯度到 logits DMA-BUF
+ * 前向: GPU workgroup per row 计算 softmax + CE loss + 梯度 + 精度
  * 反向: 梯度已在前向中写入 logits，backward 直接返回
  *
  * inputs[0] = logits [B, C] (float16 DMA-BUF)
- * inputs[1] = labels [B] (int, 需从 CPU 传入，或 int32 DMA-BUF)
- *
- * 端口自 cnn_train.cpp:515-529
+ * inputs[1] = labels [B] (int32 DMA-BUF)
  */
 #include "nn/op.hpp"
 
@@ -18,6 +16,8 @@ class SoftmaxCrossEntropy : public Op {
     float loss_ = 0.0f;
     float accuracy_ = 0.0f;
     Tensor::Ptr fwd_cache_;
+    Tensor::Ptr row_loss_;   // [B] float32 每行 CE loss
+    Tensor::Ptr row_pred_;   // [B] int32 每行预测类别
 
 public:
     SoftmaxCrossEntropy();

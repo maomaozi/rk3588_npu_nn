@@ -25,3 +25,7 @@
 #include "nn/ops/softmax_ce.hpp"
 #include "nn/ops/batchnorm2d.hpp"
 #include "nn/ops/dropout.hpp"
+
+// GPU CLBlast 算子（可选替代 NPU 路径）
+#include "nn/ops/linear_gpu.hpp"
+#include "nn/ops/conv2d_gpu.hpp"

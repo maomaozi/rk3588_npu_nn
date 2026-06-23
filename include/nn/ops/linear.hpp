@@ -30,6 +30,10 @@ class Linear : public Op {
     };
     std::unique_ptr<NpuCtx> npu_;
 
+    // Pack 缓存: 仅 SGD 更新权重后才需重新 pack
+    bool fwd_pack_valid_ = false;   // packB_nat(WT) → fwd.dB
+    bool dx_pack_valid_  = false;   // packB_nat(W) → dx.dB
+
     // 权重转置 (GPU 常驻 DMA-BUF)
     Tensor::Ptr WT_;
     Tensor::Ptr fwd_cache_;

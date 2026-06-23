@@ -127,32 +127,65 @@ __kernel void dropout_bwd(__global const half* grad_out,
 
 // ──── Batch Normalization (通道级) ────
 // 输入布局: [N][C][H][W], 沿 N/H/W 归约
-// Step 1: 每线程计算部分和，写入临时缓冲
+// 工作组大小 (Mali-G610 最优值, 经 profiling 调优)
+#define BN_WG_SIZE 128
+
+// 并行归约 mean: C 个工作组的树形归约
 __kernel void bn_reduce_mean(__global const half* in,
-                             __global float* partial_sum,
-                             int C, int NHW, int NHW_per_wi) {
-    int c = get_global_id(0);
+                             __global float* out_mean,
+                             int C, int NHW) {
+    int c = get_group_id(0);
+    int tid = get_local_id(0);
+    int gs = get_local_size(0);
     if (c >= C) return;
+
+    __local float lmem[BN_WG_SIZE];
+
     float sum = 0;
     int base = c * NHW;
-    for (int j = 0; j < NHW; j++)
+    for (int j = tid; j < NHW; j += gs)
         sum += (float)in[base + j];
-    partial_sum[c] = sum / (float)NHW;
+
+    lmem[tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s) lmem[tid] += lmem[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (tid == 0)
+        out_mean[c] = lmem[0] / (float)NHW;
 }
 
+// 并行归约 var: C 个工作组的树形归约
 __kernel void bn_reduce_var(__global const half* in,
                             __global const float* mean,
-                            __global float* partial_var,
+                            __global float* out_var,
                             int C, int NHW) {
-    int c = get_global_id(0);
+    int c = get_group_id(0);
+    int tid = get_local_id(0);
+    int gs = get_local_size(0);
     if (c >= C) return;
-    float m = mean[c], sum_sq = 0;
+
+    __local float lmem[BN_WG_SIZE];
+
+    float m = mean[c];
+    float sum_sq = 0;
     int base = c * NHW;
-    for (int j = 0; j < NHW; j++) {
-        float d = (float)in[base + j] - m;
-        sum_sq += d * d;
+    for (int j = tid; j < NHW; j += gs)
+        sum_sq += ((float)in[base + j] - m) * ((float)in[base + j] - m);
+
+    lmem[tid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s) lmem[tid] += lmem[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    partial_var[c] = sum_sq / (float)NHW;
+
+    if (tid == 0)
+        out_var[c] = lmem[0] / (float)NHW;
 }
 
 __kernel void bn_fwd(__global const half* in, __global half* out,
@@ -166,31 +199,70 @@ __kernel void bn_fwd(__global const half* in, __global half* out,
     out[i] = (half)(x_hat * (float)gamma[c] + (float)beta[c]);
 }
 
+// 并行反向: C 个工作组, 组内树形归约 sum_dg/sum_dg_xh 后计算 grad_in
 __kernel void bn_bwd(__global const half* grad_out, __global const half* in,
                      __global half* grad_in,
                      __global float* dgamma, __global float* dbeta,
                      __global const float* mean, __global const float* var,
                      __global const half* gamma,
                      int C, int NHW, float eps) {
-    int c = get_global_id(0);
+    int c = get_group_id(0);
+    int tid = get_local_id(0);
+    int gs = get_local_size(0);
     if (c >= C) return;
-    float m = mean[c], inv_std = 1.0f / sqrt(var[c] + eps);
-    float g = (float)gamma[c];
-    float sum_dg = 0, sum_dg_xh = 0;
-    int base = c * NHW;
-    for (int j = 0; j < NHW; j++) {
-        float x_hat = ((float)in[base + j] - m) * inv_std;
-        float dout = (float)grad_out[base + j];
-        sum_dg += dout;
-        sum_dg_xh += dout * x_hat;
-        dbeta[c] += dout;
+
+    __local float lsum_dg[BN_WG_SIZE];
+    __local float lsum_dg_xh[BN_WG_SIZE];
+    __local float lmean_c, linv_std, lgamma_c;
+
+    // 线程 0 加载通道级参数到 local memory
+    if (tid == 0) {
+        lmean_c = mean[c];
+        linv_std = 1.0f / sqrt(var[c] + eps);
+        lgamma_c = (float)gamma[c];
     }
-    dgamma[c] += sum_dg_xh;
-    float factor = g * inv_std;
-    for (int j = 0; j < NHW; j++) {
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float m = lmean_c, inv_std = linv_std, g = lgamma_c;
+    float my_dg = 0, my_dg_xh = 0;
+    int base = c * NHW;
+    for (int j = tid; j < NHW; j += gs) {
         float x_hat = ((float)in[base + j] - m) * inv_std;
         float dout = (float)grad_out[base + j];
-        grad_in[base + j] = (half)(factor * (dout - (sum_dg + x_hat * sum_dg_xh) / (float)NHW));
+        my_dg += dout;
+        my_dg_xh += dout * x_hat;
+    }
+
+    lsum_dg[tid] = my_dg;
+    lsum_dg_xh[tid] = my_dg_xh;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 树形归约 sum_dg 和 sum_dg_xh
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            lsum_dg[tid] += lsum_dg[tid + s];
+            lsum_dg_xh[tid] += lsum_dg_xh[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float sum_dg = lsum_dg[0];
+    float sum_dg_xh = lsum_dg_xh[0];
+
+    // 累加 dgamma/dbeta
+    if (tid == 0) {
+        dgamma[c] += sum_dg_xh;
+        dbeta[c] += sum_dg;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 计算 grad_in
+    float factor = g * inv_std;
+    float inv_NHW = 1.0f / (float)NHW;
+    for (int j = tid; j < NHW; j += gs) {
+        float x_hat = ((float)in[base + j] - m) * inv_std;
+        float dout = (float)grad_out[base + j];
+        grad_in[base + j] = (half)(factor * (dout - (sum_dg + x_hat * sum_dg_xh) * inv_NHW));
     }
 }
 
@@ -219,6 +291,27 @@ __kernel void sgd_bias(__global half* b, __global float* db,
     db[o] = 0;
 }
 
+// 融合 sgd_w + wt_build: SGD 更新权重后直接写入转置
+__kernel void sgd_wt_fuse(__global half* W, __global float* dW, __global float* vW,
+                           __global half* WT,
+                           int rows, int cols, int Wstride, int WTstride,
+                           float lr, float mom, float wd) {
+    int c = get_global_id(0), r = get_global_id(1);
+    if (r >= rows || c >= cols) return;
+    int idx = r * cols + c;
+    int wi = r * Wstride + c;
+
+    float g = dW[idx] + wd * (float)W[wi];
+    float v = mom * vW[idx] + g;
+    vW[idx] = v;
+    half new_w = (half)((float)W[wi] - lr * v);
+    W[wi] = new_w;
+    dW[idx] = 0;
+
+    // 直接写转置
+    WT[c * WTstride + r] = new_w;
+}
+
 __kernel void wt_build(__global const half* W, __global half* WT,
                        int rows, int cols, int Wstride, int WTstride) {
     int c = get_global_id(0), r = get_global_id(1);
@@ -239,6 +332,7 @@ __kernel void packA_nat(__global const half* src, __global half* dA,
     dA[(kk * M + i) * 8 + k8] = v;
 }
 
+// im2col 直接产出 native B (Nl/16, Kl/32, 16, 32)
 // im2col 直接产出 native B (Nl/16, Kl/32, 16, 32)
 __kernel void im2col_nat(__global const half* img, __global half* dB,
     int B, int Ci, int Hi, int Wi, int kh, int kw, int s, int p,
@@ -396,6 +490,192 @@ __kernel void col2im_nat(__global const float* C, __global half* gi,
         }
     }
     gi[((b * Ci + c) * Hi + hi) * Wi + wi] = (half)acc;
+}
+
+// ──── Softmax + CrossEntropy (GPU, workgroup per row) ────
+// 前向: 计算 softmax, CE loss, 精度, 并将梯度原地写入 logits
+#define SCE_WG_SIZE 128
+
+__kernel void softmax_ce_fwd(__global half* logits,       // [B, C] in/out: 输入 logits, 输出梯度
+                              __global float* row_loss,    // [B] 每行 CE loss
+                              __global int* row_pred,      // [B] 每行预测类别
+                              __global const int* labels,  // [B] 真实标签
+                              int B, int C) {
+    int b = get_group_id(0);
+    int tid = get_local_id(0);
+    int gs = get_local_size(0);
+    if (b >= B) return;
+
+    __local float lmax_val[SCE_WG_SIZE];
+    __local int   lmax_idx[SCE_WG_SIZE];
+    __local float lsum[SCE_WG_SIZE];
+    __local int   llabel;
+
+    if (tid == 0) llabel = labels[b];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int label = llabel;
+
+    // Step 1: 找每行最大值及 argmax
+    float mx = -1e30f;
+    int argmax = -1;
+    for (int j = tid; j < C; j += gs) {
+        float v = (float)logits[b * C + j];
+        if (v > mx) { mx = v; argmax = j; }
+    }
+    lmax_val[tid] = mx;
+    lmax_idx[tid] = argmax;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s && lmax_val[tid + s] > lmax_val[tid]) {
+            lmax_val[tid] = lmax_val[tid + s];
+            lmax_idx[tid] = lmax_idx[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    mx = lmax_val[0];
+    if (tid == 0) row_pred[b] = lmax_idx[0];
+
+    // Step 2: exp 并求和
+    float my_sum = 0;
+    for (int j = tid; j < C; j += gs) {
+        float v = exp((float)logits[b * C + j] - mx);
+        my_sum += v;
+    }
+    lsum[tid] = my_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s) lsum[tid] += lsum[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float sum = lsum[0];
+    float inv_sum = 1.0f / fmax(sum, 1e-7f);
+    float inv_B = 1.0f / (float)B;
+
+    // Step 3: softmax prob → CE loss (线程 0 读取 label 概率)
+    if (tid == 0) {
+        float lp = (label >= 0 && label < C)
+            ? exp((float)logits[b * C + label] - mx) * inv_sum
+            : 0.0f;
+        row_loss[b] = -log(fmax(lp, 1e-7f));
+    }
+
+    // Step 4: 原地写梯度 (softmax - onehot) / B
+    for (int j = tid; j < C; j += gs) {
+        float prob = exp((float)logits[b * C + j] - mx) * inv_sum;
+        logits[b * C + j] = (half)((prob - (float)(j == label ? 1 : 0)) * inv_B);
+    }
+}
+
+// ──── 小矩阵 GPU 直算（跳过 NPU 开销）────
+
+// 简单 GPU matmul: out = in[B][K] * W[K][N] + bias[N], 可选 ReLU
+__kernel void linear_fwd_direct(__global const half* in,  // [B][K]
+                                 __global const half* W,   // [N][Kp], Kp=up(K,32)
+                                 __global const half* bias, // [N] or null
+                                 __global half* out,        // [B][N]
+                                 int B, int K, int N, int Kstride, int act) {
+    int n = get_global_id(0), b = get_global_id(1);
+    if (b >= B || n >= N) return;
+    float sum = bias ? (float)bias[n] : 0.0f;
+    for (int k = 0; k < K; k++)
+        sum += (float)in[b * K + k] * (float)W[n * Kstride + k];
+    out[b * N + n] = (half)(act && sum < 0.0f ? 0.0f : sum);
+}
+
+// 简单 GPU matmul 反向 dX: gi = go[B][N] * WT[N][K]
+__kernel void linear_bwd_dx_direct(__global const half* go,  // [B][N]
+                                    __global const half* W,   // [N][Kp]
+                                    __global half* gi,        // [B][K]
+                                    int B, int K, int N, int Kstride) {
+    int k = get_global_id(0), b = get_global_id(1);
+    if (b >= B || k >= K) return;
+    float sum = 0;
+    for (int n = 0; n < N; n++)
+        sum += (float)go[b * N + n] * (float)W[n * Kstride + k];
+    gi[b * K + k] = (half)sum;
+}
+
+// 简单 GPU matmul 反向 dW: dW[N][K] += goT[N][B] * in[B][K]
+__kernel void linear_bwd_dw_direct(__global const half* go,  // [B][N]
+                                    __global const half* in,  // [B][K]
+                                    __global float* dW,       // [N][K]
+                                    int B, int K, int N) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (n >= N || k >= K) return;
+    float sum = 0;
+    for (int b = 0; b < B; b++)
+        sum += (float)go[b * N + n] * (float)in[b * K + k];
+    dW[n * K + k] += sum;
+}
+
+// ──── 标准 im2col/col2im（CLBlast GPU 路径用，非 native 布局）────
+
+// 标准 im2col: 输出 col[Nt][Kdim] 行主序连续
+__kernel void im2col_std(__global const half* img,
+                          __global half* col,
+                          int B, int Ci, int Hi, int Wi,
+                          int kh, int kw, int s, int p,
+                          int OH, int OW, int Kdim) {
+    int k = get_global_id(0), n = get_global_id(1);
+    int Nt = B * OH * OW;
+    if (n >= Nt || k >= Kdim) return;
+    int ow = n % OW, t = n / OW, oh = t % OH, b = t / OH;
+    int c = k / (kh * kw), r = (k / kw) % kh, kc = k % kw;
+    int hi = oh * s - p + r, wi = ow * s - p + kc;
+    half v = 0;
+    if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi)
+        v = img[((b * Ci + c) * Hi + hi) * Wi + wi];
+    col[n * Kdim + k] = v;
+}
+
+// 标准 col2im: 从 col[Nt][Kdim] 行主序累积到 gi[B][Ci][Hi][Wi]
+__kernel void col2im_std(__global const half* col,
+                          __global half* gi,
+                          int B, int Ci, int Hi, int Wi,
+                          int kh, int kw, int s, int p,
+                          int OH, int OW, int Kdim) {
+    int wi = get_global_id(0), hi = get_global_id(1), bc = get_global_id(2);
+    if (bc >= B * Ci || hi >= Hi || wi >= Wi) return;
+    int c = bc % Ci, b = bc / Ci;
+    float acc = 0;
+    for (int r = 0; r < kh; r++) {
+        int on = hi + p - r;
+        if (on % s) continue;
+        int oh = on / s;
+        if (oh < 0 || oh >= OH) continue;
+        for (int kc = 0; kc < kw; kc++) {
+            int om = wi + p - kc;
+            if (om % s) continue;
+            int ow = om / s;
+            if (ow < 0 || ow >= OW) continue;
+            int kk = (c * kh + r) * kw + kc;
+            int n = (b * OH + oh) * OW + ow;
+            acc += (float)col[n * Kdim + kk];
+        }
+    }
+    gi[((b * Ci + c) * Hi + hi) * Wi + wi] = (half)acc;
+}
+
+// 标准 bias + 可选 ReLU（CLBlast C 矩阵为行主序 FP16）
+__kernel void bias_act_std(__global const half* C,      // [M][N] FP16
+                            __global const half* bias,    // [N] FP16 or null
+                            __global half* out,           // [M][N] FP16
+                            int M, int N, int act) {
+    int n = get_global_id(0), m = get_global_id(1);
+    if (m >= M || n >= N) return;
+    float v = (float)C[m * N + n] + (bias ? (float)bias[n] : 0.0f);
+    out[m * N + n] = (half)(act && v < 0.0f ? 0.0f : v);
+}
+
+// FP16 C 矩阵累加到 FP32 dW: dW[N][K] += (float)C[n * ldk + k]
+__kernel void acc_fp16_to_fp32(__global const half* C,   // [N][ldk] FP16
+                                __global float* dW,       // [N][K] FP32
+                                int N, int K, int ldk) {
+    int k = get_global_id(0), n = get_global_id(1);
+    if (n >= N || k >= K) return;
+    dW[n * K + k] += (float)C[n * ldk + k];
 }
 
 )CLC";

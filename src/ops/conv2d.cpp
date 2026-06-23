@@ -64,11 +64,14 @@ std::vector<Tensor::Ptr> Conv2D::forward(const std::vector<Tensor::Ptr>& inputs)
     if (key != npu_->fwd_key || !npu_->fwd || !npu_->fwd->ok) {
         npu_->fwd = dev.create_gemm(out_channels_, Kdim_, Nt, true);
         npu_->fwd_key = key;
+        fwd_pack_valid_ = false;  // 新 NPU 上下文，需重新 pack
     }
 
+    cl_event evt_a = nullptr, evt_b = nullptr;
+
     if (npu_->fwd && npu_->fwd->ok) {
-        // GPU: packA_nat(W) → fwd.dA  (权重 → native A)
-        {
+        // GPU: packA_nat(W) → fwd.dA  (权重 → native A) 【仅权重变化时执行】
+        if (!fwd_pack_valid_) {
             cl_kernel k = dev.get_kernel("packA_nat");
             dev.acquire(*W); dev.acquire(npu_->fwd->dA);
             int idx = 0;
@@ -77,8 +80,9 @@ std::vector<Tensor::Ptr> Conv2D::forward(const std::vector<Tensor::Ptr>& inputs)
             int ar[] = {out_channels_, Kp, Kp, Kp};
             detail::sInt(k, idx, ar, 4);
             size_t gs[2] = {(size_t)Kp, (size_t)out_channels_};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &evt_a);
             dev.release(*W); dev.release(npu_->fwd->dA);
+            fwd_pack_valid_ = true;
         }
 
         // GPU: im2col_nat(in) → fwd.dB  (输入 → native B)
@@ -91,11 +95,12 @@ std::vector<Tensor::Ptr> Conv2D::forward(const std::vector<Tensor::Ptr>& inputs)
             int ar[] = {B, Ci, H_, W_, kh_, kw_, stride_, pad_, OH_, OW_, Kdim_, Nt, Kp, Np, Kp / 32};
             detail::sInt(k, idx, ar, 15);
             size_t gs[2] = {(size_t)Kp, (size_t)Np};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &evt_b);
             dev.release(*in); dev.release(npu_->fwd->dB);
         }
 
-        // NPU GEMM
+        // NPU GEMM (使用 event 精确同步替代 clFinish)
+        npu_->fwd->set_write_events(evt_a, evt_b);
         npu_->fwd->run();
 
         // GPU: scatter_nat(C → out, 融 ReLU)
@@ -142,6 +147,8 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
         npu_->dw_key = dw_key;
     }
 
+    cl_event dw_evt_a = nullptr, dw_evt_b = nullptr;
+
     if (npu_->dw && npu_->dw->ok) {
         // GPU: gather_nat(go) → dWg.dA  (梯度 → native A)
         {
@@ -153,7 +160,7 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             int ar[] = {B, out_channels_, OH_, OW_, NtA};
             detail::sInt(k, idx, ar, 5);
             size_t gs[2] = {(size_t)NtA, (size_t)out_channels_};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dw_evt_a);
             dev.release(*go); dev.release(npu_->dw->dA);
         }
 
@@ -167,11 +174,12 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             int ar[] = {B, Ci, H_, W_, kh_, kw_, stride_, pad_, OH_, OW_, Kdim_, Nt, NtA, Klw};
             detail::sInt(k, idx, ar, 14);
             size_t gs[2] = {(size_t)NtA, (size_t)Klw};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dw_evt_b);
             dev.release(*in); dev.release(npu_->dw->dB);
         }
 
-        // NPU GEMM
+        // NPU GEMM (使用 event 精确同步)
+        npu_->dw->set_write_events(dw_evt_a, dw_evt_b);
         npu_->dw->run();
 
         // GPU: dw_pack_nat(C → dW)
@@ -194,6 +202,7 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
     if (dx_key != npu_->dx_key || !npu_->dx || !npu_->dx->ok) {
         npu_->dx = dev.create_gemm(Kdim_, out_channels_, Nt, true);
         npu_->dx_key = dx_key;
+        dx_pack_valid_ = false;  // 新 NPU 上下文，需重新 pack
     }
 
     if (!bwd_cache_ || bwd_cache_->dim(0) != B || bwd_cache_->dim(1) != Ci
@@ -202,9 +211,11 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
     }
     auto gi = bwd_cache_;
 
+    cl_event dx_evt_a = nullptr, dx_evt_b = nullptr;
+
     if (npu_->dx && npu_->dx->ok) {
-        // GPU: packA_nat(WT) → dX.dA
-        {
+        // GPU: packA_nat(WT) → dX.dA 【仅权重变化时执行】
+        if (!dx_pack_valid_) {
             cl_kernel k = dev.get_kernel("packA_nat");
             dev.acquire(*WT_); dev.acquire(npu_->dx->dA);
             int idx = 0;
@@ -213,8 +224,9 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             int ar[] = {Kdim_, OCp, OCp, OCp};
             detail::sInt(k, idx, ar, 4);
             size_t gs[2] = {(size_t)OCp, (size_t)Kdim_};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dx_evt_a);
             dev.release(*WT_); dev.release(npu_->dx->dA);
+            dx_pack_valid_ = true;
         }
 
         // GPU: gatherB_nat(go) → dX.dB
@@ -227,11 +239,12 @@ std::vector<Tensor::Ptr> Conv2D::backward(const std::vector<Tensor::Ptr>& grad_o
             int ar[] = {B, out_channels_, OH_, OW_, OCp, Np};
             detail::sInt(k, idx, ar, 6);
             size_t gs[2] = {(size_t)OCp, (size_t)Np};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dx_evt_b);
             dev.release(*go); dev.release(npu_->dx->dB);
         }
 
-        // NPU GEMM
+        // NPU GEMM (使用 event 精确同步)
+        npu_->dx->set_write_events(dx_evt_a, dx_evt_b);
         npu_->dx->run();
 
         // GPU: col2im_nat(C → gi)
@@ -265,37 +278,30 @@ void Conv2D::optimizer_step(float lr, float momentum, float weight_decay) {
     int Wstride = up(Kdim_, 32);
     int WTstride = up(out_channels_, 32);
 
-    // sgd_w
+    // 融合 sgd_w + wt_build: 一次内核完成 SGD 更新 + 转置
     {
-        cl_kernel k = dev.get_kernel("sgd_w");
+        cl_kernel k = dev.get_kernel("sgd_wt_fuse");
         dev.acquire(*W); dev.acquire(*dW); dev.acquire(*vW);
+        dev.acquire(*WT_);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
-        int ar[] = {rows, cols, Wstride};
-        detail::sInt(k, idx, ar, 3);
-        detail::sVal(k, idx, lr);
-        detail::sVal(k, idx, momentum);
-        detail::sVal(k, idx, weight_decay);
-        size_t gs = rows * cols;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*W); dev.release(*dW); dev.release(*vW);
-    }
-
-    // wt_build: 从 W 重建 WT
-    {
-        cl_kernel k = dev.get_kernel("wt_build");
-        dev.acquire(*W); dev.acquire(*WT_);
-        int idx = 0;
-        detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, WT_->gpu_buf());
         int ar[] = {rows, cols, Wstride, WTstride};
         detail::sInt(k, idx, ar, 4);
+        detail::sVal(k, idx, lr);
+        detail::sVal(k, idx, momentum);
+        detail::sVal(k, idx, weight_decay);
         size_t gs[2] = {(size_t)cols, (size_t)rows};
         clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*W); dev.release(*WT_);
+        dev.release(*W); dev.release(*dW); dev.release(*vW);
+        dev.release(*WT_);
     }
+
+    // 权重已更新，pack 缓存失效
+    fwd_pack_valid_ = false;
+    dx_pack_valid_  = false;
 }
 
 } // namespace nn

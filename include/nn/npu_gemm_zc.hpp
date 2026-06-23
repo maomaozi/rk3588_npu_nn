@@ -62,8 +62,12 @@ public:
     /// 获取 C 矩阵 float32 指针
     float* C_ptr();
 
+    /// 设置 GPU 写完成事件 (由 pack 内核调用者设置)
+    /// run() 将等待这些事件而不是调用 clFinish
+    void set_write_events(cl_event a, cl_event b);
+
     /// 执行 NPU GEMM: C = A * B
-    /// 内部: clFinish(GPU) → mem_sync → (set_io_mem非native) → matmul_run → mem_sync
+    /// 内部: 等待 GPU 写事件 → mem_sync → matmul_run → mem_sync
     int run();
 
     /// 显式销毁 NPU 上下文
@@ -91,6 +95,11 @@ private:
     rknn_tensor_mem* memB_ = nullptr;
     rknn_tensor_mem* memC_ = nullptr;
 #endif
+    // GPU 写完成事件 (替代 clFinish)
+    cl_event evt_a_ = nullptr;
+    cl_event evt_b_ = nullptr;
+
+    void clear_events();
 };
 
 } // namespace nn

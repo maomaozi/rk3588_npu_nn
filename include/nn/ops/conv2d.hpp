@@ -28,6 +28,10 @@ class Conv2D : public Op {
     };
     std::unique_ptr<NpuCtx> npu_;
 
+    // Pack 缓存: 仅 SGD 更新权重后才需重新 pack
+    bool fwd_pack_valid_ = false;   // packA_nat(W) → fwd.dA
+    bool dx_pack_valid_  = false;   // packA_nat(WT) → dx.dA
+
     // 权重转置 WT[Kdim][up(Co,32)] (GPU 常驻 DMA-BUF)
     Tensor::Ptr WT_;
     Tensor::Ptr fwd_cache_;

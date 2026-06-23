@@ -53,21 +53,26 @@ std::vector<Tensor::Ptr> BatchNorm2D::forward(const std::vector<Tensor::Ptr>& in
     auto gamma = params_[0], beta = params_[1];
 
     if (dev.gpu_ok() && inputs[0]->dtype() == DType::Float16) {
-        // Step 1: 归约 mean
+        // 归约使用 BN_WG_SIZE=128 的工作组
+        size_t local_size = 128;
+        size_t num_groups = (size_t)C;
+        size_t global_size = num_groups * local_size;
+
+        // Step 1: 并行归约 mean
         {
             cl_kernel k = dev.get_kernel("bn_reduce_mean");
             dev.acquire(*in); dev.acquire(*mean_buf);
             int idx = 0;
             detail::sArg(k, idx, in->gpu_buf());
             detail::sArg(k, idx, mean_buf->gpu_buf());
-            int ar[] = {C, NHW, 1};
-            detail::sInt(k, idx, ar, 3);
-            size_t gs = C;
-            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+            int ar[] = {C, NHW};
+            detail::sInt(k, idx, ar, 2);
+            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr,
+                                   &global_size, &local_size, 0, nullptr, nullptr);
             dev.release(*in); dev.release(*mean_buf);
         }
 
-        // Step 2: 归约 var
+        // Step 2: 并行归约 var
         {
             cl_kernel k = dev.get_kernel("bn_reduce_var");
             dev.acquire(*in); dev.acquire(*mean_buf); dev.acquire(*var_buf);
@@ -77,8 +82,8 @@ std::vector<Tensor::Ptr> BatchNorm2D::forward(const std::vector<Tensor::Ptr>& in
             detail::sArg(k, idx, var_buf->gpu_buf());
             int ar[] = {C, NHW};
             detail::sInt(k, idx, ar, 2);
-            size_t gs = C;
-            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr,
+                                   &global_size, &local_size, 0, nullptr, nullptr);
             dev.release(*in); dev.release(*mean_buf); dev.release(*var_buf);
         }
 
@@ -181,8 +186,10 @@ std::vector<Tensor::Ptr> BatchNorm2D::backward(const std::vector<Tensor::Ptr>& g
         int ar[] = {C, NHW};
         detail::sInt(k, idx, ar, 2);
         detail::sVal(k, idx, eps_);
-        size_t gs = C;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        size_t local_size = 128;
+        size_t global_size = (size_t)C * local_size;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr,
+                               &global_size, &local_size, 0, nullptr, nullptr);
 
         dev.release(*go); dev.release(*in); dev.release(*gi);
         dev.release(*grad_params_[0]); dev.release(*grad_params_[1]);

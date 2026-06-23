@@ -22,18 +22,33 @@ uint64_t NpuGemmZc::make_key(int M, int K, int N) {
 }
 
 NpuGemmZc::~NpuGemmZc() {
+    clear_events();
     destroy();
+}
+
+void NpuGemmZc::clear_events() {
+    if (evt_a_) { clReleaseEvent(evt_a_); evt_a_ = nullptr; }
+    if (evt_b_) { clReleaseEvent(evt_b_); evt_b_ = nullptr; }
+}
+
+void NpuGemmZc::set_write_events(cl_event a, cl_event b) {
+    clear_events();
+    evt_a_ = a;
+    evt_b_ = b;
 }
 
 NpuGemmZc::NpuGemmZc(NpuGemmZc&& other) noexcept
     : ok(other.ok), nat(other.nat),
       M_pad(other.M_pad), K_pad(other.K_pad), N_pad(other.N_pad),
-      dA(std::move(other.dA)), dB(std::move(other.dB)), dC(std::move(other.dC))
+      dA(std::move(other.dA)), dB(std::move(other.dB)), dC(std::move(other.dC)),
+      evt_a_(other.evt_a_), evt_b_(other.evt_b_)
 #ifdef NN_HAVE_RKNN
     , ctx_(other.ctx_), info_(other.info_), attr_(other.attr_),
       memA_(other.memA_), memB_(other.memB_), memC_(other.memC_)
 #endif
 {
+    other.evt_a_ = nullptr;
+    other.evt_b_ = nullptr;
     other.ok = false;
 #ifdef NN_HAVE_RKNN
     other.ctx_ = 0;
@@ -43,10 +58,14 @@ NpuGemmZc::NpuGemmZc(NpuGemmZc&& other) noexcept
 
 NpuGemmZc& NpuGemmZc::operator=(NpuGemmZc&& other) noexcept {
     if (this != &other) {
+        clear_events();
         destroy();
         ok = other.ok; nat = other.nat;
         M_pad = other.M_pad; K_pad = other.K_pad; N_pad = other.N_pad;
         dA = std::move(other.dA); dB = std::move(other.dB); dC = std::move(other.dC);
+        evt_a_ = other.evt_a_; evt_b_ = other.evt_b_;
+        other.evt_a_ = nullptr;
+        other.evt_b_ = nullptr;
 #ifdef NN_HAVE_RKNN
         ctx_ = other.ctx_; info_ = other.info_; attr_ = other.attr_;
         memA_ = other.memA_; memB_ = other.memB_; memC_ = other.memC_;
@@ -157,7 +176,19 @@ int NpuGemmZc::run() {
     };
 
     auto t0 = clk::now();
-    Device::instance().finish();  // 确保 GPU 写完 A/B 再给 NPU 读
+
+    // 精确等待 GPU 写 dA/dB 的内核完成（替代 clFinish 全局排空）
+    int num_events = 0;
+    cl_event wait_list[2];
+    if (evt_a_) wait_list[num_events++] = evt_a_;
+    if (evt_b_) wait_list[num_events++] = evt_b_;
+
+    if (num_events > 0) {
+        clWaitForEvents(num_events, wait_list);
+    } else {
+        Device::instance().finish();  // fallback: 无事件可用时全局同步
+    }
+    clear_events();  // 等待完成后释放事件
     auto t1 = clk::now();
 
     rknn_mem_sync(ctx_, memA_, RKNN_MEMORY_SYNC_TO_DEVICE);
@@ -165,7 +196,6 @@ int NpuGemmZc::run() {
     auto t2 = clk::now();
 
     if (!nat) {
-        // NORM 模式：每次 run 都要重新 set_io_mem 以打包新数据
         rknn_matmul_set_io_mem(ctx_, memA_, &attr_.A);
         rknn_matmul_set_io_mem(ctx_, memB_, &attr_.B);
     }
@@ -183,7 +213,7 @@ int NpuGemmZc::run() {
         Tcf += MS(t0, t1); Tsy += MS(t1, t2) + MS(t4, t5);
         Tsi += MS(t2, t3); Tr += MS(t3, t4);
         if (++Nc % 220 == 0) {
-            std::cerr << "[PROF/" << Nc << "] clFinish=" << (long)Tcf
+            std::cerr << "[PROF/" << Nc << "] gpu_sync=" << (long)Tcf
                       << "ms memsync=" << (long)Tsy
                       << "ms set_io_mem=" << (long)Tsi
                       << "ms run(NPU)=" << (long)Tr << "ms\n";

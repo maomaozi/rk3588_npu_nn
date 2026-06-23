@@ -62,63 +62,88 @@ std::vector<Tensor::Ptr> Linear::forward(const std::vector<Tensor::Ptr>& inputs)
     auto& dev = Device::instance();
     auto W = params_[0];
 
-    // Lazy-init NPU GEMM
-    uint64_t key = NpuGemmZc::make_key(B, in_features_, out_features_);
-    if (key != npu_->fwd_key || !npu_->fwd || !npu_->fwd->ok) {
-        npu_->fwd = dev.create_gemm(B, in_features_, out_features_, true);
-        npu_->fwd_key = key;
-    }
+    // 小矩阵阈值: 总 MACs < 5M 时 GPU 直算比 NPU 流水线更快
+    bool use_direct = dev.gpu_ok() && ((long)B * in_features_ * out_features_ < 5000000L);
 
-    if (npu_->fwd && npu_->fwd->ok) {
-        // GPU: packA_nat(in) → A buffer
-        {
-            cl_kernel k = dev.get_kernel("packA_nat");
-            dev.acquire(*in); dev.acquire(npu_->fwd->dA);
-            int idx = 0;
-            detail::sArg(k, idx, in->gpu_buf());
-            detail::sArg(k, idx, npu_->fwd->dA.gpu());
-            int in_stride = (int)in->strides()[0];
-            int ar[] = {B, Kp, in_features_, in_stride};
-            detail::sInt(k, idx, ar, 4);
-            size_t gs[2] = {(size_t)Kp, (size_t)B};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*in); dev.release(npu_->fwd->dA);
+    if (use_direct) {
+        // GPU 直算: 单核完成 matmul + bias + ReLU
+        cl_kernel k = dev.get_kernel("linear_fwd_direct");
+        dev.acquire(*in); dev.acquire(*W); dev.acquire(*out);
+        if (bias_enabled_) dev.acquire(*params_[1]);
+
+        int idx = 0;
+        detail::sArg(k, idx, in->gpu_buf());
+        detail::sArg(k, idx, W->gpu_buf());
+        detail::sArg(k, idx, bias_enabled_ ? params_[1]->gpu_buf() : nullptr);
+        detail::sArg(k, idx, out->gpu_buf());
+        int ar[] = {B, in_features_, out_features_, Kp, use_relu_ ? 1 : 0};
+        detail::sInt(k, idx, ar, 5);
+        size_t gs[2] = {(size_t)out_features_, (size_t)B};
+        clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+
+        dev.release(*in); dev.release(*W); dev.release(*out);
+        if (bias_enabled_) dev.release(*params_[1]);
+    } else {
+        // NPU GEMM 路径
+        uint64_t key = NpuGemmZc::make_key(B, in_features_, out_features_);
+        if (key != npu_->fwd_key || !npu_->fwd || !npu_->fwd->ok) {
+            npu_->fwd = dev.create_gemm(B, in_features_, out_features_, true);
+            npu_->fwd_key = key;
+            fwd_pack_valid_ = false;
         }
-        // GPU: packB_nat(WT) → B buffer
-        {
-            cl_kernel k = dev.get_kernel("packB_nat");
-            dev.acquire(*WT_); dev.acquire(npu_->fwd->dB);
-            int idx = 0;
-            detail::sArg(k, idx, WT_->gpu_buf());
-            detail::sArg(k, idx, npu_->fwd->dB.gpu());
-            int ar[] = {in_features_, out_features_, Kp, Np, Np};
-            detail::sInt(k, idx, ar, 5);
-            size_t gs[2] = {(size_t)Kp, (size_t)Np};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*WT_); dev.release(npu_->fwd->dB);
-        }
-        // NPU GEMM
-        npu_->fwd->run();
 
-        // GPU: bias_act_nat(C, bias, out)
-        {
-            cl_kernel k = dev.get_kernel("bias_act_nat");
-            dev.acquire(npu_->fwd->dC);
-            if (bias_enabled_) dev.acquire(*params_[1]);
-            dev.acquire(*out);
+        cl_event evt_a = nullptr, evt_b = nullptr;
 
-            int idx = 0;
-            detail::sArg(k, idx, npu_->fwd->dC.gpu());
-            detail::sArg(k, idx, bias_enabled_ ? params_[1]->gpu_buf() : nullptr);
-            detail::sArg(k, idx, out->gpu_buf());
-            int ar[] = {B, out_features_, use_relu_ ? 1 : 0};
-            detail::sInt(k, idx, ar, 3);
-            size_t gs[2] = {(size_t)out_features_, (size_t)B};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+        if (npu_->fwd && npu_->fwd->ok) {
+            // GPU: packA_nat(in) → A buffer
+            {
+                cl_kernel k = dev.get_kernel("packA_nat");
+                dev.acquire(*in); dev.acquire(npu_->fwd->dA);
+                int idx = 0;
+                detail::sArg(k, idx, in->gpu_buf());
+                detail::sArg(k, idx, npu_->fwd->dA.gpu());
+                int in_stride = (int)in->strides()[0];
+                int ar[] = {B, Kp, in_features_, in_stride};
+                detail::sInt(k, idx, ar, 4);
+                size_t gs[2] = {(size_t)Kp, (size_t)B};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &evt_a);
+                dev.release(*in); dev.release(npu_->fwd->dA);
+            }
+            // GPU: packB_nat(WT) → B buffer 【仅权重变化时执行】
+            if (!fwd_pack_valid_) {
+                cl_kernel k = dev.get_kernel("packB_nat");
+                dev.acquire(*WT_); dev.acquire(npu_->fwd->dB);
+                int idx = 0;
+                detail::sArg(k, idx, WT_->gpu_buf());
+                detail::sArg(k, idx, npu_->fwd->dB.gpu());
+                int ar[] = {in_features_, out_features_, Kp, Np, Np};
+                detail::sInt(k, idx, ar, 5);
+                size_t gs[2] = {(size_t)Kp, (size_t)Np};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &evt_b);
+                dev.release(*WT_); dev.release(npu_->fwd->dB);
+                fwd_pack_valid_ = true;
+            }
+            npu_->fwd->set_write_events(evt_a, evt_b);
+            npu_->fwd->run();
 
-            dev.release(npu_->fwd->dC);
-            if (bias_enabled_) dev.release(*params_[1]);
-            dev.release(*out);
+            // GPU: bias_act_nat(C, bias, out)
+            {
+                cl_kernel k = dev.get_kernel("bias_act_nat");
+                dev.acquire(npu_->fwd->dC);
+                if (bias_enabled_) dev.acquire(*params_[1]);
+                dev.acquire(*out);
+                int idx = 0;
+                detail::sArg(k, idx, npu_->fwd->dC.gpu());
+                detail::sArg(k, idx, bias_enabled_ ? params_[1]->gpu_buf() : nullptr);
+                detail::sArg(k, idx, out->gpu_buf());
+                int ar[] = {B, out_features_, use_relu_ ? 1 : 0};
+                detail::sInt(k, idx, ar, 3);
+                size_t gs[2] = {(size_t)out_features_, (size_t)B};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+                dev.release(npu_->fwd->dC);
+                if (bias_enabled_) dev.release(*params_[1]);
+                dev.release(*out);
+            }
         }
     }
 
@@ -138,129 +163,175 @@ std::vector<Tensor::Ptr> Linear::backward(const std::vector<Tensor::Ptr>& grad_o
     auto& dev = Device::instance();
     auto W = params_[0];
 
-    // ─── dW = goᵀ[B×outf] · in[B×inf] ───
-    uint64_t dw_key = NpuGemmZc::make_key(out_features_, B, in_features_);
-    if (dw_key != npu_->dw_key || !npu_->dw || !npu_->dw->ok) {
-        npu_->dw = dev.create_gemm(out_features_, B, in_features_, true);
-        npu_->dw_key = dw_key;
-    }
-
-    if (npu_->dw && npu_->dw->ok) {
-        // GPU: transposeA_nat(go) → dWg.dA (A = goᵀ)
-        {
-            cl_kernel k = dev.get_kernel("transposeA_nat");
-            dev.acquire(*go); dev.acquire(npu_->dw->dA);
-            int idx = 0;
-            detail::sArg(k, idx, go->gpu_buf());
-            detail::sArg(k, idx, npu_->dw->dA.gpu());
-            int ar[] = {out_features_, B, up(B, 32)};
-            detail::sInt(k, idx, ar, 3);
-            size_t gs[2] = {(size_t)up(B, 32), (size_t)out_features_};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*go); dev.release(npu_->dw->dA);
-        }
-        // GPU: packB_nat(in) → dWg.dB (B = in)
-        {
-            cl_kernel k = dev.get_kernel("packB_nat");
-            dev.acquire(*in); dev.acquire(npu_->dw->dB);
-            int idx = 0;
-            detail::sArg(k, idx, in->gpu_buf());
-            detail::sArg(k, idx, npu_->dw->dB.gpu());
-            int in_stride = (int)in->strides()[0];
-            int ar[] = {B, in_features_, up(B, 32), up(in_features_, 16), in_stride};
-            detail::sInt(k, idx, ar, 5);
-            size_t gs[2] = {(size_t)up(B, 32), (size_t)up(in_features_, 16)};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*in); dev.release(npu_->dw->dB);
-        }
-        // NPU GEMM
-        npu_->dw->run();
-
-        // GPU: dw_pack_nat(C → dW)
-        {
-            cl_kernel k = dev.get_kernel("dw_pack_nat");
-            dev.acquire(npu_->dw->dC);
-            dev.acquire(*grad_params_[0]);
-            int idx = 0;
-            detail::sArg(k, idx, npu_->dw->dC.gpu());
-            detail::sArg(k, idx, grad_params_[0]->gpu_buf());
-            int ar[] = {out_features_, in_features_};
-            detail::sInt(k, idx, ar, 2);
-            size_t gs[2] = {(size_t)in_features_, (size_t)out_features_};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(npu_->dw->dC);
-            dev.release(*grad_params_[0]);
-        }
-    }
-
-    // ─── db = sum_b go[b][o] ───
-    if (bias_enabled_) {
-        cl_kernel k = dev.get_kernel("reduce_db");
-        dev.acquire(*go); dev.acquire(*grad_params_[1]);
-        int idx = 0;
-        detail::sArg(k, idx, go->gpu_buf());
-        detail::sArg(k, idx, grad_params_[1]->gpu_buf());
-        int ar[] = {B, out_features_};
-        detail::sInt(k, idx, ar, 2);
-        size_t gs = out_features_;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*go); dev.release(*grad_params_[1]);
-    }
-
-    // ─── dX = go[B×outf] · W[outf×inf] ───
-    uint64_t dx_key = NpuGemmZc::make_key(B, out_features_, in_features_);
-    if (dx_key != npu_->dx_key || !npu_->dx || !npu_->dx->ok) {
-        npu_->dx = dev.create_gemm(B, out_features_, in_features_, true);
-        npu_->dx_key = dx_key;
-    }
-
     if (!bwd_cache_ || bwd_cache_->dim(0) != B || bwd_cache_->dim(1) != in_features_) {
         bwd_cache_ = Tensor::create({B, in_features_}, DType::Float16);
     }
     auto gi = bwd_cache_;
 
-    if (npu_->dx && npu_->dx->ok) {
-        // GPU: packA_nat(go) → dX.dA
+    bool use_direct = dev.gpu_ok() && ((long)B * in_features_ * out_features_ < 5000000L);
+
+    if (use_direct) {
+        // ─── dW direct ───
         {
-            cl_kernel k = dev.get_kernel("packA_nat");
-            dev.acquire(*go); dev.acquire(npu_->dx->dA);
+            cl_kernel k = dev.get_kernel("linear_bwd_dw_direct");
+            dev.acquire(*go); dev.acquire(*in);
+            dev.acquire(*grad_params_[0]);
             int idx = 0;
             detail::sArg(k, idx, go->gpu_buf());
-            detail::sArg(k, idx, npu_->dx->dA.gpu());
-            int ar[] = {B, up(out_features_, 32), out_features_, out_features_};
-            detail::sInt(k, idx, ar, 4);
-            size_t gs[2] = {(size_t)up(out_features_, 32), (size_t)B};
+            detail::sArg(k, idx, in->gpu_buf());
+            detail::sArg(k, idx, grad_params_[0]->gpu_buf());
+            int ar[] = {B, in_features_, out_features_};
+            detail::sInt(k, idx, ar, 3);
+            size_t gs[2] = {(size_t)in_features_, (size_t)out_features_};
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*go); dev.release(npu_->dx->dA);
+            dev.release(*go); dev.release(*in);
+            dev.release(*grad_params_[0]);
         }
-        // GPU: packB_nat(W) → dX.dB
-        {
-            cl_kernel k = dev.get_kernel("packB_nat");
-            dev.acquire(*W); dev.acquire(npu_->dx->dB);
+        // ─── db ───
+        if (bias_enabled_) {
+            cl_kernel k = dev.get_kernel("reduce_db");
+            dev.acquire(*go); dev.acquire(*grad_params_[1]);
             int idx = 0;
-            detail::sArg(k, idx, W->gpu_buf());
-            detail::sArg(k, idx, npu_->dx->dB.gpu());
-            int ar[] = {out_features_, in_features_, up(out_features_, 32), up(in_features_, 16), Kp};
-            detail::sInt(k, idx, ar, 5);
-            size_t gs[2] = {(size_t)up(out_features_, 32), (size_t)up(in_features_, 16)};
-            clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(*W); dev.release(npu_->dx->dB);
-        }
-        // NPU GEMM
-        npu_->dx->run();
-
-        // GPU: unpack_nat(C → gi)
-        {
-            cl_kernel k = dev.get_kernel("unpack_nat");
-            dev.acquire(npu_->dx->dC); dev.acquire(*gi);
-            int idx = 0;
-            detail::sArg(k, idx, npu_->dx->dC.gpu());
-            detail::sArg(k, idx, gi->gpu_buf());
-            int ar[] = {B, in_features_};
+            detail::sArg(k, idx, go->gpu_buf());
+            detail::sArg(k, idx, grad_params_[1]->gpu_buf());
+            int ar[] = {B, out_features_};
             detail::sInt(k, idx, ar, 2);
+            size_t gs = out_features_;
+            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+            dev.release(*go); dev.release(*grad_params_[1]);
+        }
+        // ─── dX direct ───
+        {
+            cl_kernel k = dev.get_kernel("linear_bwd_dx_direct");
+            dev.acquire(*go); dev.acquire(*W); dev.acquire(*gi);
+            int idx = 0;
+            detail::sArg(k, idx, go->gpu_buf());
+            detail::sArg(k, idx, W->gpu_buf());
+            detail::sArg(k, idx, gi->gpu_buf());
+            int ar[] = {B, in_features_, out_features_, Kp};
+            detail::sInt(k, idx, ar, 4);
             size_t gs[2] = {(size_t)in_features_, (size_t)B};
             clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-            dev.release(npu_->dx->dC); dev.release(*gi);
+            dev.release(*go); dev.release(*W); dev.release(*gi);
+        }
+    } else {
+        // ─── dW = goᵀ · in (NPU) ───
+        uint64_t dw_key = NpuGemmZc::make_key(out_features_, B, in_features_);
+        if (dw_key != npu_->dw_key || !npu_->dw || !npu_->dw->ok) {
+            npu_->dw = dev.create_gemm(out_features_, B, in_features_, true);
+            npu_->dw_key = dw_key;
+        }
+
+        cl_event dw_evt_a = nullptr, dw_evt_b = nullptr;
+
+        if (npu_->dw && npu_->dw->ok) {
+            {
+                cl_kernel k = dev.get_kernel("transposeA_nat");
+                dev.acquire(*go); dev.acquire(npu_->dw->dA);
+                int idx = 0;
+                detail::sArg(k, idx, go->gpu_buf());
+                detail::sArg(k, idx, npu_->dw->dA.gpu());
+                int ar[] = {out_features_, B, up(B, 32)};
+                detail::sInt(k, idx, ar, 3);
+                size_t gs[2] = {(size_t)up(B, 32), (size_t)out_features_};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dw_evt_a);
+                dev.release(*go); dev.release(npu_->dw->dA);
+            }
+            {
+                cl_kernel k = dev.get_kernel("packB_nat");
+                dev.acquire(*in); dev.acquire(npu_->dw->dB);
+                int idx = 0;
+                detail::sArg(k, idx, in->gpu_buf());
+                detail::sArg(k, idx, npu_->dw->dB.gpu());
+                int in_stride = (int)in->strides()[0];
+                int ar[] = {B, in_features_, up(B, 32), up(in_features_, 16), in_stride};
+                detail::sInt(k, idx, ar, 5);
+                size_t gs[2] = {(size_t)up(B, 32), (size_t)up(in_features_, 16)};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dw_evt_b);
+                dev.release(*in); dev.release(npu_->dw->dB);
+            }
+            npu_->dw->set_write_events(dw_evt_a, dw_evt_b);
+            npu_->dw->run();
+            {
+                cl_kernel k = dev.get_kernel("dw_pack_nat");
+                dev.acquire(npu_->dw->dC);
+                dev.acquire(*grad_params_[0]);
+                int idx = 0;
+                detail::sArg(k, idx, npu_->dw->dC.gpu());
+                detail::sArg(k, idx, grad_params_[0]->gpu_buf());
+                int ar[] = {out_features_, in_features_};
+                detail::sInt(k, idx, ar, 2);
+                size_t gs[2] = {(size_t)in_features_, (size_t)out_features_};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+                dev.release(npu_->dw->dC);
+                dev.release(*grad_params_[0]);
+            }
+        }
+
+        // ─── db = sum_b go[b][o] ───
+        if (bias_enabled_) {
+            cl_kernel k = dev.get_kernel("reduce_db");
+            dev.acquire(*go); dev.acquire(*grad_params_[1]);
+            int idx = 0;
+            detail::sArg(k, idx, go->gpu_buf());
+            detail::sArg(k, idx, grad_params_[1]->gpu_buf());
+            int ar[] = {B, out_features_};
+            detail::sInt(k, idx, ar, 2);
+            size_t gs = out_features_;
+            clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+            dev.release(*go); dev.release(*grad_params_[1]);
+        }
+
+        // ─── dX = go · W (NPU) ───
+        uint64_t dx_key = NpuGemmZc::make_key(B, out_features_, in_features_);
+        if (dx_key != npu_->dx_key || !npu_->dx || !npu_->dx->ok) {
+            npu_->dx = dev.create_gemm(B, out_features_, in_features_, true);
+            npu_->dx_key = dx_key;
+            dx_pack_valid_ = false;
+        }
+
+        cl_event dx_evt_a = nullptr, dx_evt_b = nullptr;
+
+        if (npu_->dx && npu_->dx->ok) {
+            {
+                cl_kernel k = dev.get_kernel("packA_nat");
+                dev.acquire(*go); dev.acquire(npu_->dx->dA);
+                int idx = 0;
+                detail::sArg(k, idx, go->gpu_buf());
+                detail::sArg(k, idx, npu_->dx->dA.gpu());
+                int ar[] = {B, up(out_features_, 32), out_features_, out_features_};
+                detail::sInt(k, idx, ar, 4);
+                size_t gs[2] = {(size_t)up(out_features_, 32), (size_t)B};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dx_evt_a);
+                dev.release(*go); dev.release(npu_->dx->dA);
+            }
+            if (!dx_pack_valid_) {
+                cl_kernel k = dev.get_kernel("packB_nat");
+                dev.acquire(*W); dev.acquire(npu_->dx->dB);
+                int idx = 0;
+                detail::sArg(k, idx, W->gpu_buf());
+                detail::sArg(k, idx, npu_->dx->dB.gpu());
+                int ar[] = {out_features_, in_features_, up(out_features_, 32), up(in_features_, 16), Kp};
+                detail::sInt(k, idx, ar, 5);
+                size_t gs[2] = {(size_t)up(out_features_, 32), (size_t)up(in_features_, 16)};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, &dx_evt_b);
+                dev.release(*W); dev.release(npu_->dx->dB);
+                dx_pack_valid_ = true;
+            }
+            npu_->dx->set_write_events(dx_evt_a, dx_evt_b);
+            npu_->dx->run();
+            {
+                cl_kernel k = dev.get_kernel("unpack_nat");
+                dev.acquire(npu_->dx->dC); dev.acquire(*gi);
+                int idx = 0;
+                detail::sArg(k, idx, npu_->dx->dC.gpu());
+                detail::sArg(k, idx, gi->gpu_buf());
+                int ar[] = {B, in_features_};
+                detail::sInt(k, idx, ar, 2);
+                size_t gs[2] = {(size_t)in_features_, (size_t)B};
+                clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+                dev.release(npu_->dx->dC); dev.release(*gi);
+            }
         }
     }
 
@@ -280,25 +351,28 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
     int Wstride = up(in_features_, 32);
     int WTstride = up(out_features_, 16);
 
-    // sgd_w
+    // 融合 sgd_w + wt_build: 一次内核完成 SGD 更新 + 转置
     {
-        cl_kernel k = dev.get_kernel("sgd_w");
+        cl_kernel k = dev.get_kernel("sgd_wt_fuse");
         dev.acquire(*W); dev.acquire(*dW); dev.acquire(*vW);
+        dev.acquire(*WT_);
         int idx = 0;
         detail::sArg(k, idx, W->gpu_buf());
         detail::sArg(k, idx, dW->gpu_buf());
         detail::sArg(k, idx, vW->gpu_buf());
-        int ar[] = {rows, cols, Wstride};
-        detail::sInt(k, idx, ar, 3);
+        detail::sArg(k, idx, WT_->gpu_buf());
+        int ar[] = {rows, cols, Wstride, WTstride};
+        detail::sInt(k, idx, ar, 4);
         detail::sVal(k, idx, lr);
         detail::sVal(k, idx, momentum);
         detail::sVal(k, idx, weight_decay);
-        size_t gs = rows * cols;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        size_t gs[2] = {(size_t)cols, (size_t)rows};
+        clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         dev.release(*W); dev.release(*dW); dev.release(*vW);
+        dev.release(*WT_);
     }
 
-    // sgd_bias
+    // sgd_bias (偏置无转置，保持独立)
     if (bias_enabled_ && params_.size() >= 2) {
         auto& b  = params_[1];
         auto& db = grad_params_[1];
@@ -319,19 +393,9 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
         dev.release(*b); dev.release(*db); dev.release(*vb);
     }
 
-    // wt_build: 从 W 重建 WT
-    {
-        cl_kernel k = dev.get_kernel("wt_build");
-        dev.acquire(*W); dev.acquire(*WT_);
-        int idx = 0;
-        detail::sArg(k, idx, W->gpu_buf());
-        detail::sArg(k, idx, WT_->gpu_buf());
-        int ar[] = {rows, cols, Wstride, WTstride};
-        detail::sInt(k, idx, ar, 4);
-        size_t gs[2] = {(size_t)cols, (size_t)rows};
-        clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
-        dev.release(*W); dev.release(*WT_);
-    }
+    // 权重已更新，pack 缓存失效
+    fwd_pack_valid_ = false;
+    dx_pack_valid_  = false;
 }
 
 } // namespace nn
