@@ -1,9 +1,16 @@
 /**
- * MNIST CNN 训练示例 —— 使用 Graph 计算图
+ * MNIST 小型 ResNet 训练示例 —— 验证 DAG 计算图(残差连接)
  *
- * 使用修复后的 Graph API 驱动完整训练循环:
- *   add_op 构建图 → forward → backward → SGD 更新权重
- * 多输入节点 (SoftmaxCrossEntropy{logits,labels}) 经 input_sources 正确连接
+ * 网络结构:
+ *   stem:  Conv(1→16,3) - BN - ReLU
+ *   block1 (恒等跳连, 16→16):  [Conv-BN-ReLU-Conv-BN] + x, 再 ReLU
+ *   pool1: MaxPool 2x2                       (28→14)
+ *   block2 (1x1 投影跳连, 16→32): [Conv-BN-ReLU-Conv-BN] + Conv1x1(BN), 再 ReLU
+ *   pool2: MaxPool 2x2                       (14→7)
+ *   head:  Flatten - Linear(32*7*7→10) - SoftmaxCrossEntropy
+ *
+ * 两个残差块的输入张量均"一分为二"(喂主路 + 跳连),依赖 Graph 的 DAG 反向
+ * 在 fan-out 处累加梯度。优化器用 Adam。
  */
 #include "nn/nn.hpp"
 
@@ -11,12 +18,10 @@
 #include <iomanip>
 #include <vector>
 #include <random>
-#include <fstream>
 #include <algorithm>
 #include <numeric>
 #include <chrono>
 #include <cstring>
-#include <unistd.h>
 #include <zlib.h>
 
 using namespace nn;
@@ -67,13 +72,12 @@ struct MNIST {
 };
 
 struct ProgressBar {
-    int total, current = 0, width;
+    int total, width;
     std::chrono::high_resolution_clock::time_point t0;
     double last_update = 0;
-    ProgressBar(int t) : total(t), width(std::max(10, 40)),
+    ProgressBar(int t) : total(t), width(40),
         t0(std::chrono::high_resolution_clock::now()) {}
     void update(int cur, float loss, float acc) {
-        current = cur;
         auto now = std::chrono::high_resolution_clock::now();
         double elapsed = std::chrono::duration<double>(now - t0).count();
         if (elapsed - last_update < 0.1 && cur < total) return;
@@ -91,24 +95,20 @@ struct ProgressBar {
 };
 
 int main(int argc, char** argv) {
-    int epochs = 3, batch = 128;
-    float lr = 0.01f;
-
-    // ──── 命令行参数 ────
+    int epochs = 2, batch = 64;
+    float lr = 1e-3f;
     if (argc > 1) epochs = std::atoi(argv[1]);
     if (argc > 2) batch  = std::atoi(argv[2]);
     if (argc > 3) lr     = std::atof(argv[3]);
 
-    std::cout << "=== MNIST CNN Training (Graph API) ===\n\n";
+    std::cout << "=== MNIST 小型 ResNet (DAG 计算图, Adam) ===\n\n";
     std::cout << "Config: epochs=" << epochs << " batch=" << batch << " lr=" << lr << "\n";
 
-    // ──── 设备初始化 ────
     auto& dev = Device::instance();
     if (!dev.init()) { std::cerr << "Device init failed\n"; return 1; }
     std::cout << "GPU: " << (dev.gpu_ok() ? "yes" : "no")
               << "  NPU: " << (dev.npu_ok() ? "yes" : "no") << "\n";
 
-    // ──── 加载数据 ────
     MNIST train, test;
     if (!train.load("mnist_data/train-images-idx3-ubyte.gz",
                     "mnist_data/train-labels-idx1-ubyte.gz") ||
@@ -119,32 +119,49 @@ int main(int argc, char** argv) {
     }
     std::cout << "Train: " << train.n << "  Test: " << test.n << "\n\n";
 
-    // ──── 构建计算图 ────
     auto img    = Tensor::create({batch, 1, 28, 28}, DType::Float16);
     auto labels = Tensor::create({batch}, DType::Int32);
 
     Graph g;
-    auto c1   = g.add_op(std::make_shared<Conv2dGpu>(1, 8, 3, 1, 1), {img})[0];
-    auto r1   = g.add_op(std::make_shared<ReLU>(), {c1})[0];
-    auto p1   = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {r1})[0];
-    auto c2   = g.add_op(std::make_shared<Conv2dGpu>(8, 16, 3, 1, 1), {p1})[0];
-    auto r2   = g.add_op(std::make_shared<ReLU>(), {c2})[0];
-    auto p2   = g.add_op(std::make_shared<MaxPool2D>(2, 2, 0), {r2})[0];
-    auto f    = g.add_op(std::make_shared<Flatten>(), {p2})[0];
-    auto fc1o = g.add_op(std::make_shared<LinearGpu>(16 * 7 * 7, 128, true, true), {f})[0];
-    auto r3   = g.add_op(std::make_shared<ReLU>(), {fc1o})[0];
-    auto fc2o = g.add_op(std::make_shared<LinearGpu>(128, 10, true, false), {r3})[0];
-    auto lt   = g.add_op(std::make_shared<SoftmaxCrossEntropy>(), {fc2o, labels})[0];
+
+    // 恒等残差块: 通道/空间不变, 跳连为恒等
+    auto identity_block = [&](Tensor::Ptr in, int ch) {
+        auto f = g.chain(in)
+                   .then<Conv2D>(ch, ch, 3, 1, 1).then<BatchNorm2D>(ch).then<ReLU>()
+                   .then<Conv2D>(ch, ch, 3, 1, 1).then<BatchNorm2D>(ch).out();
+        auto add = g.add(std::make_shared<Add>(), f, in);   // in 在此 fan-out: 主路 + 跳连
+        return g.add(std::make_shared<ReLU>(), add);
+    };
+    // 投影残差块: 通道 in_ch→out_ch (空间不变), 跳连用 1x1 卷积匹配通道
+    auto proj_block = [&](Tensor::Ptr in, int in_ch, int out_ch) {
+        auto f = g.chain(in)
+                   .then<Conv2D>(in_ch, out_ch, 3, 1, 1).then<BatchNorm2D>(out_ch).then<ReLU>()
+                   .then<Conv2D>(out_ch, out_ch, 3, 1, 1).then<BatchNorm2D>(out_ch).out();
+        auto skip = g.chain(in)
+                      .then<Conv2D>(in_ch, out_ch, 1, 1, 0).then<BatchNorm2D>(out_ch).out();
+        auto add = g.add(std::make_shared<Add>(), f, skip);  // in fan-out: 主路 + 1x1 跳连
+        return g.add(std::make_shared<ReLU>(), add);
+    };
+
+    // stem
+    auto s = g.chain(img)
+               .then<Conv2D>(1, 16, 3, 1, 1).then<BatchNorm2D>(16).then<ReLU>().out();
+    auto b1 = identity_block(s, 16);                                  // [B,16,28,28]
+    auto p1 = g.add(std::make_shared<MaxPool2D>(2, 2, 0), b1);         // [B,16,14,14]
+    auto b2 = proj_block(p1, 16, 32);                                 // [B,32,14,14]
+    auto p2 = g.add(std::make_shared<MaxPool2D>(2, 2, 0), b2);         // [B,32,7,7]
+    auto logits = g.chain(p2)
+                    .then<Flatten>()
+                    .then<Linear>(32 * 7 * 7, 10, true, false).out();
+    auto lt = g.add(std::make_shared<SoftmaxCrossEntropy>(), logits, labels);
+
     g.build();
+    g.train();
+    std::cout << g.summary() << "\n";
 
-    // 获取损失函数引用（用于读取 loss/accuracy）
     auto loss_fn = std::static_pointer_cast<SoftmaxCrossEntropy>(g.ops().back());
+    Adam opt(lr, 0.9f, 0.999f, 1e-8f, 0.0f);
 
-    SGD sgd(lr, 0.9f, 1e-4f);
-
-    std::cout << "Graph: " << g.ops().size() << " ops\n\n";
-
-    // ──── 训练索引 ────
     std::vector<int> train_idx(train.n), test_idx(test.n);
     std::iota(train_idx.begin(), train_idx.end(), 0);
     std::iota(test_idx.begin(), test_idx.end(), 0);
@@ -155,60 +172,55 @@ int main(int argc, char** argv) {
     for (int epoch = 0; epoch < epochs; epoch++) {
         std::shuffle(train_idx.begin(), train_idx.end(), rng);
         float epoch_loss = 0, epoch_acc = 0;
-        int num_batches = (train.n + batch - 1) / batch;
+        int num_batches = train.n / batch;   // 丢弃不足一个 batch 的尾部(BN 稳定)
 
         std::cout << "Epoch " << (epoch + 1) << "/" << epochs << "\n";
-        ProgressBar bar(train.n);
-
-        // 打印初始权重，用于验证 SGD 是否生效
-        float w0 = (float)g.ops()[0]->params_[0]->f16()[0];
-        std::cerr << "  W_conv1[0]=" << w0 << std::endl;
+        ProgressBar bar(num_batches * batch);
 
         for (int bi = 0; bi < num_batches; bi++) {
-            // ── 加载数据到 DMA-BUF ──
             int start = bi * batch;
-            int actual_batch = std::min(batch, train.n - start);
-            train.batch(train_idx, start, actual_batch, img->f16(), labels->i32());
+            train.batch(train_idx, start, batch, img->f16(), labels->i32());
 
-            // ── 前向 ──
             g.forward();
-            dev.finish();  // 等 GPU 完成，读 loss
-
+            dev.finish();
             float loss = lt->f32()[0];
             float acc  = loss_fn->accuracy();
 
-            // ── 反向 ──
-            g.backward();  // 末尾已含 clFinish，确保梯度就绪
-
-            // ── SGD 更新 ──
-            sgd.step(g.ops());
+            g.backward();
+            opt.step(g.ops());
             dev.finish();
+            opt.zero_grad(g.ops());
 
-            // ── 清零梯度 ──
-            sgd.zero_grad(g.ops());
-
-            epoch_loss += loss * actual_batch;
-            epoch_acc  += acc  * actual_batch;
-            bar.update(start + actual_batch, loss, acc);
+            epoch_loss += loss * batch;
+            epoch_acc  += acc  * batch;
+            bar.update(start + batch, loss, acc);
         }
         bar.done();
+        epoch_loss /= num_batches * batch;
+        epoch_acc  /= num_batches * batch;
 
-        float w1 = (float)g.ops()[0]->params_[0]->f16()[0];
-        std::cerr << "  W_conv1[0] after epoch: " << w1;
-        std::cerr << (w0 != w1 ? " (CHANGED)" : " (UNCHANGED)") << std::endl;
+        // 验证
+        g.eval();
+        float val_loss = 0, val_acc = 0;
+        int val_batches = test.n / batch;
+        for (int bi = 0; bi < val_batches; bi++) {
+            test.batch(test_idx, bi * batch, batch, img->f16(), labels->i32());
+            g.forward();
+            dev.finish();
+            val_loss += loss_fn->loss()     * batch;
+            val_acc  += loss_fn->accuracy() * batch;
+        }
+        val_loss /= val_batches * batch;
+        val_acc  /= val_batches * batch;
+        g.train();
 
-        epoch_loss /= train.n;
-        epoch_acc  /= train.n;
-
-        auto train_time = std::chrono::duration<double>(
+        double elapsed = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - total_start).count();
-
         std::cout << "  Train loss:" << std::fixed << std::setprecision(4) << epoch_loss
                   << " acc:" << std::setprecision(2) << epoch_acc
-                  << "% | " << std::setprecision(1) << train_time << "s\n";
-
-        fflush(stdout); fflush(stderr);
-        _exit(0);
+                  << "% | Val loss:" << std::setprecision(4) << val_loss
+                  << " acc:" << std::setprecision(2) << val_acc
+                  << "% | " << std::setprecision(1) << elapsed << "s\n";
     }
 
     std::cout << "\nDone.\n";

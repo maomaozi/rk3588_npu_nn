@@ -14,6 +14,7 @@
 #include "nn/op.hpp"
 #include "nn/graph.hpp"
 #include "nn/sgd.hpp"
+#include "nn/adam.hpp"
 
 // 算子
 #include "nn/ops/relu.hpp"
@@ -25,6 +26,12 @@
 #include "nn/ops/softmax_ce.hpp"
 #include "nn/ops/batchnorm2d.hpp"
 #include "nn/ops/dropout.hpp"
+#include "nn/ops/reshape.hpp"
+#include "nn/ops/activations.hpp"
+#include "nn/ops/avgpool2d.hpp"
+#include "nn/ops/concat.hpp"
+#include "nn/ops/mse.hpp"
+#include "nn/ops/cross_entropy.hpp"
 
 // GPU CLBlast 算子（可选替代 NPU 路径）
 #include "nn/ops/linear_gpu.hpp"

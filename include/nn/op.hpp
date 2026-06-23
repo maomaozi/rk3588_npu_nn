@@ -27,8 +27,11 @@ public:
     /// 参数梯度（与 params_ 一一对应）
     std::vector<Tensor::Ptr> grad_params_;
 
-    /// 优化器状态（momentum 速度等，与 params_ 一一对应）
+    /// 优化器状态（SGD momentum 速度 / Adam 一阶矩 m，与 params_ 一一对应）
     std::vector<Tensor::Ptr> state_;
+
+    /// 优化器第二状态（Adam 二阶矩 v，与 params_ 一一对应；SGD 不用，惰性分配）
+    std::vector<Tensor::Ptr> state2_;
 
     /// 前向保存的张量，供反向使用
     /// 调用者应在每次 forward 前 clear，backward 后 clear
@@ -63,6 +66,11 @@ public:
     /// 每个 Op 子类实现自己的更新逻辑（GPU sgd_w / sgd_bias / wt_build）
     virtual void optimizer_step(float lr, float momentum, float weight_decay);
 
+    /// Adam 优化器步进。bc1=1-β1^t, bc2=1-β2^t 由 Adam 按全局步数算好传入。
+    /// 默认空实现（无参数算子）；含参算子 override，镜像各自 optimizer_step 的布局/转置逻辑。
+    virtual void adam_step(float lr, float beta1, float beta2, float eps,
+                           float weight_decay, float bc1, float bc2);
+
     /// 是否需要计算输入梯度 (dX)。
     /// Graph::build 对"所有输入均为外部"的节点 (如首层) 置 false，
     /// 这些节点的 dX 不会被任何上游消费，跳过可省去一次 NPU 往返 + pack/col2im。
@@ -76,6 +84,10 @@ public:
 protected:
     /// 便捷方法：添加参数及对应梯度和状态
     void add_param(Tensor::Ptr param);
+
+    /// 惰性分配 Adam 二阶矩 state2_（与 state_ 同形状/同布局，置零）。
+    /// 含参算子在 adam_step 开头调用一次。
+    void ensure_adam_state();
 };
 
 using OpPtr = std::shared_ptr<Op>;

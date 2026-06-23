@@ -17,8 +17,44 @@
 #include <typeinfo>
 #include <cxxabi.h>
 #include <cstdlib>
+#include <cstring>
+#include <set>
 
 namespace nn {
+
+namespace {
+// 创建与 tmpl 同形状/同 dtype 的零张量（zeros_like 仅分配不清零，故显式 memset）
+Tensor::Ptr make_zero(const Tensor& tmpl) {
+    auto t = Tensor::create(tmpl.shape(), tmpl.dtype());
+    std::memset(t->f16(), 0, t->bytes());   // f16() 即基址指针，按字节清零适用所有 dtype
+    return t;
+}
+
+// acc += g （原地）。GPU f16 走 add_fwd 同址累加，保持与反向其余内核同队列有序；否则 CPU。
+void accumulate_into(const Tensor::Ptr& acc, const Tensor::Ptr& g) {
+    auto& dev = Device::instance();
+    int n = acc->numel();
+    if (dev.gpu_ok() && acc->dtype() == DType::Float16 && g->dtype() == DType::Float16) {
+        cl_kernel k = dev.get_kernel("add_fwd");
+        dev.acquire(*acc); dev.acquire(*g);
+        int idx = 0;
+        detail::sArg(k, idx, acc->gpu_buf());
+        detail::sArg(k, idx, g->gpu_buf());
+        detail::sArg(k, idx, acc->gpu_buf());   // out == acc，逐元素同址安全
+        detail::sVal(k, idx, n);
+        size_t local = 256;
+        size_t gs = (((size_t)n + local - 1) / local) * local;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
+        dev.release(*acc); dev.release(*g);
+    } else if (acc->dtype() == DType::Float32) {
+        auto* a = acc->f32(); auto* b = g->f32();
+        for (int i = 0; i < n; i++) a[i] += b[i];
+    } else {
+        auto* a = acc->f16(); auto* b = g->f16();
+        for (int i = 0; i < n; i++) a[i] = (float16)((float)a[i] + (float)b[i]);
+    }
+}
+} // namespace
 
 namespace {
 // 去除 typeid 名字修饰，summary() 用于显示算子类型（冷路径）。
@@ -133,21 +169,75 @@ void Graph::forward() {
 }
 
 void Graph::backward() {
-    std::vector<Tensor::Ptr> grad;
+    // ── DAG 反向自动微分 ──
+    // 按反向拓扑序(节点构造顺序的逆)遍历；每个算子的输入梯度沿 input_sources
+    // 回灌到生产者节点对应输出的"梯度累加器"，分叉(fan-out)处求和。
+    //
+    // 别名处理：算子可能就地修改/复用梯度 buffer（如 ReLU 原地改 go、Add 把同一
+    // buffer 同时返回给两个输入）。用 claimed 集合追踪已被"直传"占用的 buffer：
+    //   - 首个贡献且 buffer 未占用 → 直传(零拷贝快路径)并占用；
+    //   - buffer 已占用 → 分配独立累加器(零初始化)再加，避免污染另一路；
+    //   - 后续贡献 → 原地累加。
+    // 处理完某节点后释放其输入累加器的占用（已消费，下游可复用为快路径）。
+    const int N = static_cast<int>(nodes_.size());
+    if (N == 0) { Device::instance().finish(); return; }
 
-    for (int i = static_cast<int>(nodes_.size()) - 1; i >= 0; i--) {
-        if (i == static_cast<int>(nodes_.size()) - 1) {
-            grad = nodes_[i].op->backward({});
-        } else if (!grad.empty()) {
-            grad = nodes_[i].op->backward(grad);
+    std::vector<std::vector<Tensor::Ptr>> gout(N);
+    for (int i = 0; i < N; i++)
+        gout[i].assign(nodes_[i].outputs.size(), nullptr);
+
+    std::set<const void*> claimed;   // 已被直传占用的梯度 buffer (按 DmaBuf 指针)
+
+    for (int i = N - 1; i >= 0; i--) {
+        auto& node = nodes_[i];
+        const int nout = static_cast<int>(node.outputs.size());
+
+        bool any = false;
+        for (int k = 0; k < nout; k++) if (gout[i][k]) { any = true; break; }
+
+        std::vector<Tensor::Ptr> gi;
+        if (!any) {
+            // 无累计梯度：末端损失节点用 backward({}) 自带种子；其余(死输出)跳过。
+            if (i == N - 1) gi = node.op->backward({});
+            else continue;
         } else {
-            break;
+            std::vector<Tensor::Ptr> go(nout);
+            for (int k = 0; k < nout; k++)
+                go[k] = gout[i][k] ? gout[i][k] : make_zero(*node.outputs[k]);
+            gi = node.op->backward(go);
         }
-        nodes_[i].grad_inputs = grad;
+        node.grad_inputs = gi;
+
+        // 释放本节点输入累加器的占用（已被 backward 消费）
+        for (int k = 0; k < nout; k++)
+            if (gout[i][k]) claimed.erase(gout[i][k]->shared_buf().get());
+
+        // 回灌输入梯度到各生产者，分叉处累加
+        const int M = std::min(gi.size(), node.input_sources.size());
+        for (int j = 0; j < M; j++) {
+            int src  = node.input_sources[j].first;
+            int sout = node.input_sources[j].second;
+            if (src < 0) continue;            // 外部输入(图像/标签等)，无需回传
+            auto& g = gi[j];
+            if (!g) continue;                 // 算子跳过了该输入梯度(如首层 dX)
+            const void* key = g->shared_buf().get();
+            if (!gout[src][sout]) {
+                if (claimed.count(key)) {
+                    // buffer 已被占用：独立累加器，避免别名污染
+                    auto acc = make_zero(*g);
+                    accumulate_into(acc, g);
+                    gout[src][sout] = acc;
+                } else {
+                    gout[src][sout] = g;       // 直传(零拷贝快路径)
+                    claimed.insert(key);
+                }
+            } else {
+                accumulate_into(gout[src][sout], g);   // fan-out 累加
+            }
+        }
     }
 
-    // 关键同步点：确保所有 GPU 梯度计算完成后再进行 SGD
-    // 否则 dw_pack_nat 等 GPU 内核可能尚未写完 dW，导致 SGD 读到旧值
+    // 关键同步点：确保所有 GPU 梯度计算完成后再进行优化器步进
     Device::instance().finish();
 }
 

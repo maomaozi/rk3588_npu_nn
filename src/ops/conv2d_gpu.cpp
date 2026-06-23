@@ -214,4 +214,35 @@ void Conv2dGpu::optimizer_step(float lr, float momentum, float weight_decay) {
     }
 }
 
+void Conv2dGpu::adam_step(float lr, float beta1, float beta2, float eps,
+                          float weight_decay, float bc1, float bc2) {
+    auto& dev = Device::instance();
+    if (!dev.gpu_ok()) return;
+    ensure_adam_state();
+
+    auto& W  = params_[0];
+    auto& dW = grad_params_[0];
+    auto& mW = state_[0];
+    auto& vW = state2_[0];
+    int rows = out_channels_, cols = Kdim_;
+
+    {
+        cl_kernel k = dev.get_kernel("adam_w");
+        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*mW); dev.acquire(*vW);
+        int idx = 0;
+        detail::sArg(k, idx, W->gpu_buf());
+        detail::sArg(k, idx, dW->gpu_buf());
+        detail::sArg(k, idx, mW->gpu_buf());
+        detail::sArg(k, idx, vW->gpu_buf());
+        int ar[] = {rows, cols, cols};   // stride = cols (无 padding)
+        detail::sInt(k, idx, ar, 3);
+        detail::sVal(k, idx, lr);   detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
+        detail::sVal(k, idx, eps);  detail::sVal(k, idx, weight_decay);
+        detail::sVal(k, idx, bc1);  detail::sVal(k, idx, bc2);
+        size_t gs = (size_t)rows * cols;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        dev.release(*W); dev.release(*dW); dev.release(*mW); dev.release(*vW);
+    }
+}
+
 } // namespace nn

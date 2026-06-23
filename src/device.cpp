@@ -678,6 +678,247 @@ __kernel void acc_fp16_to_fp32(__global const half* C,   // [N][ldk] FP16
     dW[n * K + k] += (float)C[n * ldk + k];
 }
 
+// ──── 更多激活函数 (Sigmoid / Tanh / LeakyReLU / GELU) ────
+// fwd: 逐元素; bwd: 原地修改梯度 g。
+// Sigmoid/Tanh 反向用前向输出 y; LeakyReLU/GELU 用前向输入 x。
+
+__kernel void sigmoid_fwd(__global const half* in, __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    out[i] = (half)(1.0f / (1.0f + exp(-(float)in[i])));
+}
+__kernel void sigmoid_bwd(__global const half* y, __global half* g, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float yy = (float)y[i];
+    g[i] = (half)((float)g[i] * yy * (1.0f - yy));
+}
+
+__kernel void tanh_fwd(__global const half* in, __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    out[i] = (half)tanh((float)in[i]);
+}
+__kernel void tanh_bwd(__global const half* y, __global half* g, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float yy = (float)y[i];
+    g[i] = (half)((float)g[i] * (1.0f - yy * yy));
+}
+
+__kernel void leaky_relu_fwd(__global const half* in, __global half* out, int N, float slope) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float x = (float)in[i];
+    out[i] = (half)(x > 0.0f ? x : slope * x);
+}
+__kernel void leaky_relu_bwd(__global const half* x, __global half* g, int N, float slope) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    if ((float)x[i] <= 0.0f) g[i] = (half)((float)g[i] * slope);
+}
+
+// GELU (tanh 近似): 0.5x(1+tanh(√(2/π)(x+0.044715x³)))
+__kernel void gelu_fwd(__global const half* in, __global half* out, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float x = (float)in[i];
+    float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    out[i] = (half)(0.5f * x * (1.0f + tanh(u)));
+}
+__kernel void gelu_bwd(__global const half* xin, __global half* g, int N) {
+    int i = get_global_id(0);
+    if (i >= N) return;
+    float x = (float)xin[i];
+    float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    float t = tanh(u);
+    float du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
+    float dgelu = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * du;
+    g[i] = (half)((float)g[i] * dgelu);
+}
+
+// ──── 平均池化 (任意 kernel/stride/pad, count_include_pad) ────
+__kernel void avgpool(__global const half* in, __global half* out,
+                      int C, int H, int W, int OH, int OW,
+                      int kh, int kw, int sh, int sw, int ph, int pw) {
+    int ow = get_global_id(0), oh = get_global_id(1), c = get_global_id(2);
+    if (c >= C || oh >= OH || ow >= OW) return;
+    float sum = 0.0f;
+    for (int r = 0; r < kh; r++)
+        for (int kc = 0; kc < kw; kc++) {
+            int hi = oh * sh - ph + r;
+            int wi = ow * sw - pw + kc;
+            if (hi >= 0 && hi < H && wi >= 0 && wi < W)
+                sum += (float)in[(c * H + hi) * W + wi];
+        }
+    out[(c * OH + oh) * OW + ow] = (half)(sum / (float)(kh * kw));
+}
+__kernel void avgpool_bwd(__global const half* go, __global half* gi,
+                          int C, int H, int W, int OH, int OW,
+                          int kh, int kw, int sh, int sw, int ph, int pw) {
+    int w = get_global_id(0), h = get_global_id(1), c = get_global_id(2);
+    if (c >= C || h >= H || w >= W) return;
+    float inv = 1.0f / (float)(kh * kw);
+    // 仅遍历覆盖 (h,w) 的输出窗口范围
+    int numh = h + ph - kh;
+    int oh_lo = numh < 0 ? 0 : (numh / sh + 1);
+    int oh_hi = (h + ph) / sh; if (oh_hi > OH - 1) oh_hi = OH - 1;
+    int numw = w + pw - kw;
+    int ow_lo = numw < 0 ? 0 : (numw / sw + 1);
+    int ow_hi = (w + pw) / sw; if (ow_hi > OW - 1) ow_hi = OW - 1;
+    float acc = 0.0f;
+    for (int oh = oh_lo; oh <= oh_hi; oh++)
+        for (int ow = ow_lo; ow <= ow_hi; ow++)
+            acc += (float)go[(c * OH + oh) * OW + ow];
+    gi[(c * H + h) * W + w] = (half)(acc * inv);
+}
+
+// ──── Concat: [outer,axA,inner] 与 [outer,axB,inner] 的 offB 处子块互拷 ────
+// dir==0: a → b 区域 (前向拼接);  dir!=0: b 区域 → a (反向切分)
+__kernel void concat_slice(__global half* a, __global half* b,
+                           int outer, int axA, int inner, int axB, int offB, int dir) {
+    int i  = get_global_id(0);   // inner
+    int ax = get_global_id(1);   // A 的 axis 位置
+    int o  = get_global_id(2);   // outer
+    if (o >= outer || ax >= axA || i >= inner) return;
+    int ia = (o * axA + ax) * inner + i;
+    int ib = (o * axB + (ax + offB)) * inner + i;
+    if (dir == 0) b[ib] = a[ia];
+    else          a[ia] = b[ib];
+}
+
+// ──── MSE: 扁平归约 sum((p-t)²) + 写梯度 2(p-t)/N ────
+#define MSE_WG_SIZE 256
+__kernel void mse_fwd(__global const half* pred, __global const half* target,
+                      __global half* grad, __global float* partial, int N) {
+    int tid = get_local_id(0);
+    int gid = get_global_id(0);
+    int gsz = get_global_size(0);
+    int lsz = get_local_size(0);
+    __local float lmem[MSE_WG_SIZE];
+    float invN = 1.0f / (float)N;
+    float s = 0.0f;
+    for (int i = gid; i < N; i += gsz) {
+        float d = (float)pred[i] - (float)target[i];
+        grad[i] = (half)(2.0f * d * invN);
+        s += d * d;
+    }
+    lmem[tid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int st = lsz / 2; st > 0; st >>= 1) {
+        if (tid < st) lmem[tid] += lmem[tid + st];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) partial[get_group_id(0)] = lmem[0];
+}
+
+// ──── CrossEntropy (接受概率输入, NLL 风格), workgroup per row ────
+// loss[b] = -log(p[b,label]);  grad[b,label] = -1/(B·p[b,label]), 其余 0
+#define CE_WG_SIZE 128
+__kernel void ce_prob_fwd(__global const half* probs,  // [B,C] 概率
+                          __global float* row_loss,     // [B]
+                          __global int* row_pred,       // [B] argmax (精度)
+                          __global const int* labels,   // [B]
+                          __global half* grad,          // [B,C] 输出梯度
+                          int B, int C) {
+    int b   = get_group_id(0);
+    int tid = get_local_id(0);
+    int gs  = get_local_size(0);
+    if (b >= B) return;
+    __local float lmax[CE_WG_SIZE];
+    __local int   largi[CE_WG_SIZE];
+    __local int   llabel;
+    if (tid == 0) llabel = labels[b];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int label = llabel;
+
+    float mx = -1e30f; int ai = -1;
+    for (int j = tid; j < C; j += gs) {
+        float p = (float)probs[b * C + j];
+        if (p > mx) { mx = p; ai = j; }
+        grad[b * C + j] = (half)0;          // 先清零全行
+    }
+    lmax[tid] = mx; largi[tid] = ai;
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);  // 保证清零对线程0可见
+
+    for (int s = gs / 2; s > 0; s >>= 1) {
+        if (tid < s && lmax[tid + s] > lmax[tid]) {
+            lmax[tid] = lmax[tid + s]; largi[tid] = largi[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) {
+        row_pred[b] = largi[0];
+        float p = (label >= 0 && label < C) ? (float)probs[b * C + label] : 1.0f;
+        p = fmax(p, 1e-7f);
+        row_loss[b] = -log(p);
+        grad[b * C + label] = (half)(-1.0f / ((float)B * p));
+    }
+}
+
+// ──── Adam 优化器内核 ────
+// m = state_[i] (一阶矩), v = state2_[i] (二阶矩), 均为 f32 且与 dW 同布局(连续)。
+// W 可带 Wstride padding; 权重衰减以 L2 方式并入梯度 (g = dW + wd*W)，与 SGD 一致。
+// bc1 = 1-β1^t, bc2 = 1-β2^t (host 端按步数 t 计算后传入)。
+
+// 融合 adam + wt_build (Linear/Conv2D NPU 路径): 更新 W 并写转置
+__kernel void adam_wt_fuse(__global half* W, __global float* dW,
+                           __global float* mW, __global float* vW, __global half* WT,
+                           int rows, int cols, int Wstride, int WTstride,
+                           float lr, float b1, float b2, float eps, float wd,
+                           float bc1, float bc2) {
+    int c = get_global_id(0), r = get_global_id(1);
+    if (r >= rows || c >= cols) return;
+    int idx = r * cols + c;
+    int wi  = r * Wstride + c;
+    float w = (float)W[wi];
+    float g = dW[idx] + wd * w;
+    float m = b1 * mW[idx] + (1.0f - b1) * g;
+    float v = b2 * vW[idx] + (1.0f - b2) * g * g;
+    mW[idx] = m; vW[idx] = v;
+    float mhat = m / bc1;
+    float vhat = v / bc2;
+    half nw = (half)(w - lr * mhat / (sqrt(vhat) + eps));
+    W[wi] = nw;
+    dW[idx] = 0;
+    WT[c * WTstride + r] = nw;
+}
+
+// adam 更新 W (GPU 路径, 无转置)
+__kernel void adam_w(__global half* W, __global float* dW,
+                     __global float* mW, __global float* vW,
+                     int rows, int cols, int Wstride,
+                     float lr, float b1, float b2, float eps, float wd,
+                     float bc1, float bc2) {
+    int i = get_global_id(0);
+    if (i >= rows * cols) return;
+    int r = i / cols, c = i % cols, wi = r * Wstride + c;
+    float w = (float)W[wi];
+    float g = dW[i] + wd * w;
+    float m = b1 * mW[i] + (1.0f - b1) * g;
+    float v = b2 * vW[i] + (1.0f - b2) * g * g;
+    mW[i] = m; vW[i] = v;
+    float mhat = m / bc1, vhat = v / bc2;
+    W[wi] = (half)(w - lr * mhat / (sqrt(vhat) + eps));
+    dW[i] = 0;
+}
+
+// adam 更新 bias / gamma / beta (1D 连续, 无权重衰减, 与 sgd_bias 对齐)
+__kernel void adam_bias(__global half* b, __global float* db,
+                        __global float* mb, __global float* vb,
+                        int n, float lr, float b1, float b2, float eps,
+                        float bc1, float bc2) {
+    int o = get_global_id(0);
+    if (o >= n) return;
+    float g = db[o];
+    float m = b1 * mb[o] + (1.0f - b1) * g;
+    float v = b2 * vb[o] + (1.0f - b2) * g * g;
+    mb[o] = m; vb[o] = v;
+    float mhat = m / bc1, vhat = v / bc2;
+    b[o] = (half)((float)b[o] - lr * mhat / (sqrt(vhat) + eps));
+    db[o] = 0;
+}
+
 )CLC";
 
 // ═══════════════════════════════════════════════════════════════

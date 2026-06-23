@@ -99,6 +99,12 @@ public:
     /// 重置中间状态
     void reset();
 
+    /// 节点数（构造顺序即拓扑序）
+    size_t num_nodes() const { return nodes_.size(); }
+
+    /// 测试/调试用：取第 i 个节点 backward 后对各输入的梯度（DAG 反向已正确累加 fan-out）。
+    const std::vector<Tensor::Ptr>& node_grad_inputs(size_t i) const { return nodes_[i].grad_inputs; }
+
 private:
     std::vector<OpPtr> ops_;
     std::vector<OpPtr> topo_order_;

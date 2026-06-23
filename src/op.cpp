@@ -33,6 +33,22 @@ void Op::optimizer_step(float lr, float momentum, float weight_decay) {
     // 默认空实现：无参数算子不需要更新
 }
 
+void Op::ensure_adam_state() {
+    if (state2_.size() == state_.size()) return;
+    state2_.clear();
+    for (auto& s : state_) {
+        // v 与 m(state_) 同形状/同布局，置零
+        auto v = Tensor::create(s->shape(), DType::Float32);
+        memset(v->f32(), 0, v->bytes());
+        state2_.push_back(v);
+    }
+}
+
+void Op::adam_step(float lr, float beta1, float beta2, float eps,
+                   float weight_decay, float bc1, float bc2) {
+    // 默认空实现：无参数算子不需要更新
+}
+
 std::vector<Tensor::Ptr> Op::infer_output_shapes(
     const std::vector<Tensor::Ptr>& inputs) {
     // 默认回退：调用 forward() 获取形状（会启动 GPU 内核）

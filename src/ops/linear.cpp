@@ -398,4 +398,66 @@ void Linear::optimizer_step(float lr, float momentum, float weight_decay) {
     dx_pack_valid_  = false;
 }
 
+void Linear::adam_step(float lr, float beta1, float beta2, float eps,
+                       float weight_decay, float bc1, float bc2) {
+    auto& dev = Device::instance();
+    if (!dev.gpu_ok()) return;
+    ensure_adam_state();
+
+    auto& W  = params_[0];
+    auto& dW = grad_params_[0];
+    auto& mW = state_[0];
+    auto& vW = state2_[0];
+
+    int rows = out_features_, cols = in_features_;
+    int Wstride = up(in_features_, 32);
+    int WTstride = up(out_features_, 16);
+
+    // 融合 adam + wt_build
+    {
+        cl_kernel k = dev.get_kernel("adam_wt_fuse");
+        dev.acquire(*W); dev.acquire(*dW); dev.acquire(*mW); dev.acquire(*vW);
+        dev.acquire(*WT_);
+        int idx = 0;
+        detail::sArg(k, idx, W->gpu_buf());
+        detail::sArg(k, idx, dW->gpu_buf());
+        detail::sArg(k, idx, mW->gpu_buf());
+        detail::sArg(k, idx, vW->gpu_buf());
+        detail::sArg(k, idx, WT_->gpu_buf());
+        int ar[] = {rows, cols, Wstride, WTstride};
+        detail::sInt(k, idx, ar, 4);
+        detail::sVal(k, idx, lr);   detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
+        detail::sVal(k, idx, eps);  detail::sVal(k, idx, weight_decay);
+        detail::sVal(k, idx, bc1);  detail::sVal(k, idx, bc2);
+        size_t gs[2] = {(size_t)cols, (size_t)rows};
+        clEnqueueNDRangeKernel(dev.queue(), k, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+        dev.release(*W); dev.release(*dW); dev.release(*mW); dev.release(*vW);
+        dev.release(*WT_);
+    }
+
+    if (bias_enabled_ && params_.size() >= 2) {
+        auto& b  = params_[1];
+        auto& db = grad_params_[1];
+        auto& mb = state_[1];
+        auto& vb = state2_[1];
+        int n = out_features_;
+        cl_kernel k = dev.get_kernel("adam_bias");
+        dev.acquire(*b); dev.acquire(*db); dev.acquire(*mb); dev.acquire(*vb);
+        int idx = 0;
+        detail::sArg(k, idx, b->gpu_buf());
+        detail::sArg(k, idx, db->gpu_buf());
+        detail::sArg(k, idx, mb->gpu_buf());
+        detail::sArg(k, idx, vb->gpu_buf());
+        detail::sVal(k, idx, n);
+        detail::sVal(k, idx, lr);  detail::sVal(k, idx, beta1); detail::sVal(k, idx, beta2);
+        detail::sVal(k, idx, eps); detail::sVal(k, idx, bc1);   detail::sVal(k, idx, bc2);
+        size_t gs = n;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        dev.release(*b); dev.release(*db); dev.release(*mb); dev.release(*vb);
+    }
+
+    fwd_pack_valid_ = false;
+    dx_pack_valid_  = false;
+}
+
 } // namespace nn

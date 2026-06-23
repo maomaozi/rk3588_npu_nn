@@ -44,52 +44,62 @@ cd build && ctest -j4
 | test_softmax_ce | GPU softmax + CE 损失/精度/梯度 |
 | test_batchnorm2d | 并行归约前向/反向 |
 | test_dropout | 推理直通/训练模式 |
-| test_graph | 多输入连接/权重变化/数据流/梯度流 (9 个子测试) |
+| test_graph | 多输入连接/权重/数据流/梯度流 + chain/add/train-eval (12 个子测试) |
 | test_integration | CNN 端到端前向+反向无崩溃 |
 | test_linear_gpu | GPU CLBlast Linear 前向/反向/ReLU/SGD |
 | test_conv2d_gpu | GPU CLBlast Conv2D 前向/反向 |
 
 ## 算子清单
 
+### 张量布局约定
+
+| 张量 | 形状 | 含义 |
+|------|------|------|
+| 4D 特征图 | `[N, C, H, W]` (NCHW) | N=batch，C=channel，H/W=空间高宽 |
+| 2D 张量 | `[B, F]` | B=batch，F=features |
+| 标签 | `[B]` | Int32 类别索引 |
+
+激活与权重用 `Float16`，梯度与动量用 `Float32`，索引/标签用 `Int32`。
+卷积/池化输出空间尺寸：`OH = (H + 2·pad − k) / stride + 1`（OW 同理）。
+
 ### 基础算子
 
-| 算子 | 图构建 | 说明 |
-|------|--------|------|
-| ReLU | `make_shared<ReLU>()` | `out = max(0, in)`，GPU 内核 |
-| MaxPool2D | `make_shared<MaxPool2D>(2, 2, 0)` | `[B,C,H,W] → [B,C,H/2,W/2]` |
-| Flatten | `make_shared<Flatten>(1)` | 零拷贝视图 |
-| Add / Mul | `make_shared<Add/Mul>()` | 逐元素运算，GPU 内核 |
-| BatchNorm2D | `make_shared<BatchNorm2D>(C)` | 通道级归一化，GPU 并行归约 |
-| Dropout | `make_shared<Dropout>(0.5)` | 训练随机失活，推理直通 |
+| 算子 | 构造签名 | 参数 | 输入 → 输出 |
+|------|---------|------|------------|
+| ReLU | `ReLU()` | 无 | `[…]` → 同形状；`out = max(0, in)` |
+| MaxPool2D | `MaxPool2D(int k=2, int s=2, int p=0)` | `k` 窗口边长、`s` 步长、`p` padding | `[N,C,H,W]` → `[N,C,OH,OW]`；记录 argmax 供反向散射 |
+| Flatten | `Flatten(int start_dim=1)` | `start_dim` 自该维起展平 | `[N,C,H,W]` → `[N, C·H·W]`；纯元数据零拷贝视图 |
+| Add / Mul | `Add()` / `Mul()` | 无（两输入） | `(a, b)` 同形状 → 同形状逐元素 `a+b` / `a×b` |
+| BatchNorm2D | `BatchNorm2D(int C, float eps=1e-5, float momentum=0.1)` | `C` 通道数、`eps` 数值稳定项、`momentum` running 统计动量 | `[N,C,H,W]` → 同形状；通道级归一化，`gamma/beta` 可训练；`eval()` 用 running_mean/var |
+| Dropout | `Dropout(float p=0.5)` | `p` 丢弃概率 | `[…]` → 同形状；训练随机清零并 ×`1/(1−p)`，`eval()` 直通 |
 
 ### GEMM 算子（NPU 后端）
 
-| 算子 | 图构建 | 说明 |
-|------|--------|------|
-| Conv2D | `make_shared<Conv2D>(in_c, out_c, k, s, p)` | im2col + NPU GEMM + scatter |
-| Linear | `make_shared<Linear>(inf, outf, bias, relu)` | pack + NPU GEMM + bias+激活 |
+| 算子 | 构造签名 | 参数 | 输入 → 输出 |
+|------|---------|------|------------|
+| Conv2D | `Conv2D(int in_c, int out_c, int k, int s=1, int p=0)` | `in_c`/`out_c` 输入/输出通道、`k` 方形核边长、`s` 步长、`p` padding | `[N, in_c, H, W]` → `[N, out_c, OH, OW]`；**前向 scatter 阶段恒融合 ReLU**（输出已激活） |
+| Linear | `Linear(int inf, int outf, bool bias=true, bool relu=true)` | `inf`/`outf` 输入/输出特征、`bias` 是否加偏置、`relu` 前向是否融合 ReLU | `[B, inf]` → `[B, outf]`；前接 4D 须先 `Flatten` |
 
-NPU 路径使用 native tiled 布局（见下文），GPU 负责 pack/scatter，NPU 仅执行 GEMM 计算。
+NPU 路径使用 native tiled 布局（见下文），GPU 负责 pack/scatter，NPU 仅执行 GEMM。
 
 ### GEMM 算子（GPU CLBlast 后端）
 
-| 算子 | 图构建 | 说明 |
-|------|--------|------|
-| Conv2dGpu | `make_shared<Conv2dGpu>(in_c, out_c, k, s, p)` | 标准 im2col + CLBlast GEMM |
-| LinearGpu | `make_shared<LinearGpu>(inf, outf, bias, relu)` | 标准行主序 + CLBlast GEMM |
+| 算子 | 构造签名 | 参数 | 输入 → 输出 |
+|------|---------|------|------------|
+| Conv2dGpu | `Conv2dGpu(int in_c, int out_c, int k, int s=1, int p=0)` | 同 `Conv2D` | 同 `Conv2D`；标准 im2col + CLBlast，**不融合 ReLU**（需显式加 `ReLU` 层） |
+| LinearGpu | `LinearGpu(int inf, int outf, bool bias=true, bool relu=true)` | 同 `Linear` | 同 `Linear`；标准行主序 + CLBlast，`relu=true` 时融合 ReLU |
 
-GPU 路径使用标准行主序布局，无需 native tiled packing/unpacking，无 NPU 跨设备同步开销。
-构造函数参数与 NPU 版本一致，可在同一 Graph 中混合使用。
+构造参数与 NPU 版本一致，可在同一 `Graph` 中混用。
 
-> **注意**：`Conv2D` 和 `Linear`（`relu=true`）内部融合了 ReLU，Graph 中无需额外添加 ReLU 层。
-> `Conv2dGpu` 和 `LinearGpu` 不融合 ReLU，需要显式添加 ReLU 层（或设置 `relu=true`）。
+> **ReLU 融合差异（易踩坑）**：NPU `Conv2D` 输出**恒经 ReLU**；GPU `Conv2dGpu` **不**激活。
+> `Linear`/`LinearGpu` 由 `relu` 参数控制。混用时注意据此决定是否显式添加 `ReLU` 层。
 
 ### 训练组件
 
-| 组件 | 说明 |
-|------|------|
-| SoftmaxCrossEntropy | GPU workgroup-per-row softmax + CE + 梯度原地写回 |
-| SGD | GPU 原地更新权重（sgd_w / sgd_wt_fuse / sgd_bias） |
+| 组件 | 构造签名 | 输入 → 输出 | 说明 |
+|------|---------|------------|------|
+| SoftmaxCrossEntropy | `SoftmaxCrossEntropy()` | `(logits [B,C] f16, labels [B] i32)` → `loss [1] f32` | 前向一次算 softmax+CE+梯度（写回 logits）+`accuracy()`；反向直接返回 |
+| SGD | `SGD(float lr, float momentum=0.9, float weight_decay=1e-4)` | `step(ops)` / `zero_grad(ops)` | GPU 原地更新 DMA-BUF 驻留权重 |
 
 ## 构图 API
 
@@ -194,39 +204,13 @@ MNIST CNN 训练（B=128, RK3588），每 epoch（含验证）墙钟：
 NPU 仍然是性能最优选择。GPU CLBlast 后端适合作为 NPU 不可用时的备选方案，
 或在 NPU 被其他任务占用时分担小矩阵 GEMM。
 
-> NPU 路径经下方"瓶颈定位与优化"一轮迭代后，相比早期版本（~9.6s/epoch）提升约 27%。
-> 剖析发现瓶颈不在 NPU 计算（~2.1s/epoch），而在 GPU 端把数据打包成 NPU native 布局的
-> pack/im2col 搬运内核（`PROF=1 ./build/examples/mnist_train` 可看 NPU GEMM 内部分解：
-> `gpu_sync` 即等待这些 GPU 内核的时间，曾达 ~5.6s/epoch）。
+> 瓶颈不在 NPU 计算（~2.1s/epoch），而在 GPU 端将数据打包成 NPU native 布局的 pack/im2col
+> 搬运内核。一轮针对性优化（pack 仅 launch 有效线程、首层 dX 图级死代码消除、`im2col_t_nat`
+> 消除每线程整数除法）将 `gpu_sync` 由 ~5.6s 降至 ~3.8s/epoch，端到端较早期版本（~9.6s）
+> 提升约 27%。剖析用 `PROF=1 ./build/examples/mnist_train`；微基准见仓库根目录 `bench_*.cpp`。
 
-### 已实施的优化
-
-- **Pack 权重缓存**：`packA_nat(W)` / `packB_nat(WT)` 仅在 SGD 更新权重后执行一次
-- **OpenCL Event 同步**：`clWaitForEvents` 精准等待，替代全局 `clFinish` 排空
-- **BatchNorm2D 并行归约**：C 个工作组树形归约，替代单线程串行
-- **SGD + 转置融合**：`sgd_wt_fuse` 内核一次完成权重更新和转置
-- **GPU SoftmaxCE**：workgroup-per-row 并行计算 softmax + CE + 梯度
-- **张量输出缓存**：首次分配后复用（含 Conv 输出与 MaxPool 的 argmax），每 epoch DMA-BUF 分配降至 ~20 次量级
-- **惰性形状推断**：`add_op` 阶段仅 CPU 推断形状，不启动 GPU 内核
-
-### 瓶颈定位与优化（GPU pack/im2col 搬运内核）
-
-native 布局 pack 内核（`im2col_nat` / `im2col_t_nat` / `gatherB_nat` 等）是 GPU 端主要开销。
-针对性优化（`gpu_sync` 5.6s → 3.8s/epoch，−32%）：
-
-- **仅启动有效线程**：native pack 把 K 维补齐到 32 的倍数（如 conv1 `Kdim=9→32`，72% 线程在写零）。
-  零填充区改由 `NpuGemmZc::init` 一次性预置零保持，pack 内核只 launch 有效线程
-  （`gs` 维度 `Kp→Kdim`、`OCp→Co` 等）。conv1 `im2col_nat` 提速 **9.3×**。
-- **图级死代码消除**：首层（输入全为外部）的输入梯度 dX 不被任何节点消费 →
-  `Op::needs_input_grad_` 由 `Graph::build` 自动置位，`Conv2D`/`Linear` 反向跳过整段 dX
-  （省一次 NPU 往返 + pack + col2im）。
-- **`im2col_t_nat` 内核重写**（通用，适配任意 Ci/kernel/stride/pad）：
-  闭式 `segStart = seg·Nl·SEG`（消除 per-thread 循环）+ kernel-index 解码表
-  `ndec[n]={c,r,kc}`（`Conv2D` 构造时填一次，消除每线程 `c/r/kc` 运行时整数除法，
-  Mali 无硬件整数除法）+ `SEG/32/16` 改用 2 的幂移位。多尺寸实测 1.1–3×。
-
-> 微基准 `bench_kernels.cpp` / `bench_compare.cpp` / `bench_im2colt.cpp`（profiling 队列，
-> 逐内核多尺寸计时 + 正确性校验）位于仓库根目录，可独立编译复跑。
+其余优化：pack 权重缓存（仅 SGD 后重 pack）、OpenCL event 精准同步、BatchNorm 并行归约、
+SGD+转置融合内核、GPU SoftmaxCE、张量输出缓存复用、`add_op` 惰性形状推断（不启动内核）。
 
 ## 同步模型
 

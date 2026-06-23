@@ -2,7 +2,7 @@
  * MNIST CNN 训练示例 —— 使用 Graph 计算图
  *
  * 使用修复后的 Graph API 驱动完整训练循环:
- *   add_op 构建图 → forward → backward → SGD 更新权重
+ *   add_op 构建图 → forward → backward → Adam 更新权重
  * 多输入节点 (SoftmaxCrossEntropy{logits,labels}) 经 input_sources 正确连接
  */
 #include "nn/nn.hpp"
@@ -91,15 +91,16 @@ struct ProgressBar {
 
 int main(int argc, char** argv) {
     int epochs = 3, batch = 128;
-    float lr = 0.01f;
+    float lr = 1e-3f;   // Adam 常用学习率
 
     // ──── 命令行参数 ────
     if (argc > 1) epochs = std::atoi(argv[1]);
     if (argc > 2) batch  = std::atoi(argv[2]);
     if (argc > 3) lr     = std::atof(argv[3]);
 
-    std::cout << "=== MNIST CNN Training (Graph API) ===\n\n";
-    std::cout << "Config: epochs=" << epochs << " batch=" << batch << " lr=" << lr << "\n";
+    std::cout << "=== MNIST CNN Training (Graph API, Adam) ===\n\n";
+    std::cout << "Config: epochs=" << epochs << " batch=" << batch << " lr=" << lr
+              << " optimizer=Adam\n";
 
     // ──── 设备初始化 ────
     auto& dev = Device::instance();
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
     // 获取损失函数引用（用于读取 loss/accuracy）
     auto loss_fn = std::static_pointer_cast<SoftmaxCrossEntropy>(g.ops().back());
 
-    SGD sgd(lr, 0.9f, 1e-4f);
+    Adam opt(lr, 0.9f, 0.999f, 1e-8f, 0.0f);
 
     std::cout << "Graph: " << g.ops().size() << " ops\n\n";
 
@@ -164,7 +165,7 @@ int main(int argc, char** argv) {
         std::cout << "Epoch " << (epoch + 1) << "/" << epochs << "\n";
         ProgressBar bar(train.n);
 
-        // 打印初始权重，用于验证 SGD 是否生效
+        // 打印初始权重，用于验证优化器是否生效
         float w0 = (float)g.ops()[0]->params_[0]->f16()[0];
         std::cerr << "  W_conv1[0]=" << w0 << std::endl;
 
@@ -184,12 +185,12 @@ int main(int argc, char** argv) {
             // ── 反向 ──
             g.backward();  // 末尾已含 clFinish，确保梯度就绪
 
-            // ── SGD 更新 ──
-            sgd.step(g.ops());
+            // ── Adam 更新 ──
+            opt.step(g.ops());
             dev.finish();
 
             // ── 清零梯度 ──
-            sgd.zero_grad(g.ops());
+            opt.zero_grad(g.ops());
 
             epoch_loss += loss * actual_batch;
             epoch_acc  += acc  * actual_batch;

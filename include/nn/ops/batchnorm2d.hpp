@@ -31,6 +31,8 @@ public:
         return {Tensor::create(inputs[0]->shape(), inputs[0]->dtype())};
     }
     void optimizer_step(float lr, float momentum, float weight_decay) override;
+    void adam_step(float lr, float beta1, float beta2, float eps,
+                   float weight_decay, float bc1, float bc2) override;
 };
 
 } // namespace nn

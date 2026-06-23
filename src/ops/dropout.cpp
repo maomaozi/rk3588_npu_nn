@@ -51,8 +51,10 @@ std::vector<Tensor::Ptr> Dropout::forward(const std::vector<Tensor::Ptr>& inputs
         detail::sArg(k, idx, mask_->gpu_buf());
         detail::sVal(k, idx, N);
         detail::sVal(k, idx, p_);  // scale = p (mask > p → keep)
-        size_t gs = N;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        // 显式 local size 256: 避免驱动在某些尺寸自选次优 local size (参见 relu/激活调优)
+        size_t local = 256;
+        size_t gs = (((size_t)N + local - 1) / local) * local;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
         dev.release(*in); dev.release(*out); dev.release(*mask_);
     } else {
         // CPU fallback
@@ -87,8 +89,10 @@ std::vector<Tensor::Ptr> Dropout::backward(const std::vector<Tensor::Ptr>& grad_
         detail::sArg(k, idx, mask->gpu_buf());
         detail::sVal(k, idx, N);
         detail::sVal(k, idx, p_);
-        size_t gs = N;
-        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, nullptr, 0, nullptr, nullptr);
+        // 显式 local size 256: 避免驱动在某些尺寸自选次优 local size (参见 relu/激活调优)
+        size_t local = 256;
+        size_t gs = (((size_t)N + local - 1) / local) * local;
+        clEnqueueNDRangeKernel(dev.queue(), k, 1, nullptr, &gs, &local, 0, nullptr, nullptr);
         dev.release(*go); dev.release(*mask);
     }
 

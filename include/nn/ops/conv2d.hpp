@@ -58,6 +58,8 @@ public:
         return {Tensor::create({in->dim(0), out_channels_, OH(in->dim(2)), OW(in->dim(3))}, DType::Float16)};
     }
     void optimizer_step(float lr, float momentum, float weight_decay) override;
+    void adam_step(float lr, float beta1, float beta2, float eps,
+                   float weight_decay, float bc1, float bc2) override;
 
     // 供 SGD 使用的维度信息
     int in_channels()  const { return in_channels_; }
