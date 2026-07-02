@@ -95,7 +95,7 @@ struct ProgressBar {
 };
 
 int main(int argc, char** argv) {
-    int epochs = 2, batch = 64;
+    int epochs = 2, batch = 128;
     float lr = 1e-3f;
     if (argc > 1) epochs = std::atoi(argv[1]);
     if (argc > 2) batch  = std::atoi(argv[2]);
